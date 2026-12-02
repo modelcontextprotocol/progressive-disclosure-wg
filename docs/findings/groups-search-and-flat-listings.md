@@ -1,6 +1,16 @@
-# Groups and tool search on a 3,036-tool catalog
+# Groups, search and flat listings: tools and resources
 
-From [olaservo](https://github.com/olaservo), 2026-11-30. The code, the task sets, the raw results and a file for every run are in [olaservo/mcp-progressive-disclosure-evals](https://github.com/olaservo/mcp-progressive-disclosure-evals). Its [experiment index](https://github.com/olaservo/mcp-progressive-disclosure-evals/blob/2626482/docs/results.md) lists every run. Each figure below links to the results file it was read from. Hand this file and that repo's README to your own LLM for the longer story.
+From [olaservo](https://github.com/olaservo), 2026-11-30, with book sections added 2026-12-02. The code, the task sets, the raw results and a file for every run are in [olaservo/mcp-progressive-disclosure-evals](https://github.com/olaservo/mcp-progressive-disclosure-evals). Its [experiment index](https://github.com/olaservo/mcp-progressive-disclosure-evals/blob/2626482/docs/results.md) lists every run. Each figure below links to the results file it was read from. Hand this file and that repo's README to your own LLM for the longer story.
+
+## In brief
+
+Each line is a result that held in more than one run, with the findings it comes from. Numbers are counts, not rates.
+
+- On jobs of three or four tool calls, Haiku 5.5 did 187 of 210 required steps with search and 209 with groups. Opus 5.5 did 206 and 210. The task key was revised twice after results (findings 1 and 2).
+- Most of search's misses were tools the model asked for and the search did not return. Raising the result limit from 5 to 20 raised the steps Haiku's queries could reach from 156 to 202 of 210 (finding 3, H2).
+- The text a model picks a group from changed the result. Six open models picked the right group 10 to 19 times of 20 with templated descriptions and 17 to 20 with task vocabulary. With books as the top-level groups over book sections, 27 of the 47 trials that read no key section never opened the right book (findings 8 and 15).
+- On book sections served as resources, chapter groups were not separable from a flat listing or from search over section text, on two task sets and two graders, and at 1,677 units. Search over titles and descriptions trailed them by 27 to 39 of 117. The tasks' wording favours search over text (findings 11, 12 and 14, and Limits).
+- Groups used more input tokens than search and fewer than a flat listing: 2.3 to 3.2 times search with 271 tool groups, about 5 to 11 times search with 56 chapter groups, and a half to a sixth of a flat listing as it grew from 344 to 1,677 units (findings 5, 11 and 14).
 
 ## Terms
 
