@@ -9,4 +9,4 @@ Experimental Findings |
 
 ## Groups and tool search on a 3,036-tool catalog
 
-From [olaservo](https://github.com/olaservo), November 2026. Groups from #19 against the Messages API's tool search on Cloudflare's API MCP server, with the hypotheses raised in the working group, the findings that bear on each, limits, and questions for #19 and the positioning document. [Read it](findings/groups-and-tool-search-cloudflare.md). Code and raw results: [olaservo/mcp-progressive-disclosure-evals](https://github.com/olaservo/mcp-progressive-disclosure-evals).
+From [olaservo](https://github.com/olaservo), November 2026. Groups from #19 against the Messages API's tool search on Cloudflare's API MCP server, and chapter groups against a flat listing and search on book sections served as resources, with the hypotheses raised in the working group, the findings that bear on each, limits, and questions for #19 and the positioning document. [Read it](findings/groups-and-tool-search-cloudflare.md). Code and raw results: [olaservo/mcp-progressive-disclosure-evals](https://github.com/olaservo/mcp-progressive-disclosure-evals).
