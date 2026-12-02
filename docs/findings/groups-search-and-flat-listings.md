@@ -2,15 +2,16 @@
 
 From [olaservo](https://github.com/olaservo), 2026-11-30, with book sections added 2026-12-02. The code, the task sets, the raw results and a file for every run are in [olaservo/mcp-progressive-disclosure-evals](https://github.com/olaservo/mcp-progressive-disclosure-evals). Its [experiment index](https://github.com/olaservo/mcp-progressive-disclosure-evals/blob/2626482/docs/results.md) lists every run. Each figure below links to the results file it was read from. Hand this file and that repo's README to your own LLM for the longer story.
 
-## In brief
+## In brief, for the extension's design
 
-Each line is a result that held in more than one run, with the findings it comes from. Numbers are counts, not rates.
+Each line names a choice #19 makes or leaves open, then the results that bear on it. Numbers are counts, not rates. The questions are at the end of this page.
 
-- On jobs of three or four tool calls, Haiku 5.5 did 187 of 210 required steps with search and 209 with groups. Opus 5.5 did 206 and 210. The task key was revised twice after results (findings 1 and 2).
-- Most of search's misses were tools the model asked for and the search did not return. Raising the result limit from 5 to 20 raised the steps Haiku's queries could reach from 156 to 202 of 210 (finding 3, H2).
-- The text a model picks a group from changed the result. Six open models picked the right group 10 to 19 times of 20 with templated descriptions and 17 to 20 with task vocabulary. With books as the top-level groups over book sections, 27 of the 47 trials that read no key section never opened the right book (findings 8 and 15).
-- On book sections served as resources, chapter groups were not separable from a flat listing or from search over section text, on two task sets and two graders, and at 1,677 units. Search over titles and descriptions trailed them by 27 to 39 of 117. The tasks' wording favours search over text (findings 11, 12 and 14, and Limits).
-- Groups used more input tokens than search and fewer than a flat listing: 2.3 to 3.2 times search with 271 tool groups, about 5 to 11 times search with 56 chapter groups, and a half to a sixth of a flat listing as it grew from 344 to 1,677 units (findings 5, 11 and 14).
+- Group descriptions (question 1). Six open models picked the right group 10 to 19 times of 20 with templated descriptions and 17 to 20 with task vocabulary (finding 8).
+- What `groups/list` returns at the top level. With four books as the top-level groups over book sections, 27 of the 47 trials that read no key section never opened the right book. With the 56 chapters at the top, key sections were read in 86 trials against 70 (finding 15). The book level adds a choice before the chapter.
+- Listing size. Groups used more input tokens than search and fewer than a flat listing: 2.3 to 3.2 times search with 271 tool groups, about 5 to 11 times search with 56 chapter groups, and a half to a sixth of a flat listing as it grew from 344 to 1,677 units (findings 5, 11 and 14).
+- Primitives other than tools (H8). A client and server implementing #19 served book sections as a group's resources, read with `resources/read` (finding 15). In the eval's own loop, chapter groups were not separable from a flat listing or from search over section text, on two task sets, two graders and at 1,677 units, and search over titles and descriptions trailed them by 27 to 39 of 117 (findings 11, 12 and 14).
+- Groups without search. On jobs of three or four tool calls, Haiku 5.5 did 187 of 210 required steps with search and 209 with groups, and Opus 5.5 did 206 and 210. Most search misses were tools the model asked for and the search did not return, and raising the result limit from 5 to 20 raised Haiku's reach from 156 to 202 (findings 1 to 3, question 4). The task key was revised twice after results.
+- Groups with search. In Claude Code the groups arm loaded its tools through the host's tool search (finding 10), so the two can be combined.
 
 ## Terms
 
@@ -95,3 +96,5 @@ Not checked against the current text of either document.
 2. How should a client combine listings from several servers, and can it list some servers' groups and not others?
 3. How should a client present groups of the same name from several servers?
 4. Should a comparison of search against groups state how many tools a search returns?
+5. #19 names `-32002` for an unknown group. Protocol revision 2026-07-28 answers a missing resource with `-32602`, and the TypeScript SDK maps `-32002` to it. Which should a server send?
+6. Should tools a group disclosed stay callable after the server sends `tools/list_changed`? The fast-agent client keeps them, since they are not in `tools/list`.
