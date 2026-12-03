@@ -98,3 +98,5 @@ Not checked against the current text of either document.
 4. Should a comparison of search against groups state how many tools a search returns?
 5. #19 names `-32002` for an unknown group. Protocol revision 2026-07-28 answers a missing resource with `-32602`, and the TypeScript SDK maps `-32002` to it. Which should a server send?
 6. Should tools a group disclosed stay callable after the server sends `tools/list_changed`? The fast-agent client keeps them, since they are not in `tools/list`.
+7. `ListGroupsResult` and `GetGroupResult` extend `CacheableResult`, so 2026-07-28 requires `ttlMs` and `cacheScope`. #19 gives no values for them, and the TypeScript SDK adds them only to its own methods, so the bookshelf server sends neither. What should a server send, and must a client re-fetch at `ttlMs`?
+8. When should `groups/list` paginate? With the 56 chapters at the top, the bookshelf server's single page was about 50 KB of JSON.
