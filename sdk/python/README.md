@@ -128,8 +128,6 @@ anyio.run(main)
 
 ## What changes in revision 2?
 
-Both peers advertise `{"revision": "2"}` under `io.modelcontextprotocol/skills` in their extension settings.
-
 * `skills/list` and the `skill` field of `skills/get` stay unchanged. In particular, `skill.resources` still describes the skill's files and their digests.
 * `skills/get` can also return `tools` and `resources` alongside `skill`. These optional arrays contain MCP definitions from the server. The file digests don't cover them.
 * `tools/list` and `resources/list` omit grouped entries even after a read. Follow pagination cursors through empty pages. Clients without revision 2 get the full lists. Skills requests require matching revisions.
