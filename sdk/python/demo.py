@@ -1,5 +1,6 @@
 import anyio
 from mcp import Client
+from mcp.shared.uri_template import UriTemplate
 
 from mcp_skills_v2 import (
     MCPServer,
@@ -45,9 +46,9 @@ def store_policy() -> str:
     return "Return a book within 30 days of delivery."
 
 
-@shipping.resource("shop://delivery")
-def delivery_policy() -> str:
-    return "Delivery takes 3–5 days."
+@shipping.resource("shop://orders/{order_id}/delivery")
+def delivery_status(order_id: str) -> str:
+    return f"Order {order_id} arrives on Friday."
 
 
 @server.tool()
@@ -65,6 +66,12 @@ async def main():
             print((await api.read_file(result.skill)).text)
             for resource in result.resources or []:
                 print("Resource:", resource.uri)
+            for template in result.resource_templates or []:
+                uri = UriTemplate.parse(template.uri_template).expand(
+                    {"order_id": "123"}
+                )
+                delivery = await client.read_resource(uri)
+                print(delivery.contents[0].text)
             for tool in result.tools or []:
                 if visible.setdefault(tool.name, tool) != tool:
                     raise ValueError(f"Conflicting tool: {tool.name}")

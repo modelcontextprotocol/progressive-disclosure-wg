@@ -19,9 +19,11 @@ from mcp.server import MCPServer as BaseServer
 from mcp.server.extension import ResourceBinding, ToolBinding
 from mcp.server.mcpserver.resources import FunctionResource
 from mcp.server.mcpserver.resources import Resource as ServerResource
+from mcp.server.mcpserver.resources import ResourceTemplate as ServerTemplate
 from mcp.server.mcpserver.tools import Tool as FunctionTool
 from mcp.shared.exceptions import MCPError
-from mcp_types import Resource, Tool
+from mcp.shared.uri_template import UriTemplate
+from mcp_types import Resource, ResourceTemplate, Tool
 
 _Fn = TypeVar("_Fn", bound=Callable[..., Any])
 
@@ -39,6 +41,7 @@ class GetSkillResult(BaseResult):
 
     tools: list[Tool] | None = None
     resources: list[Resource] | None = None
+    resource_templates: list[ResourceTemplate] | None = None
 
 
 GET = Method("skills/get", GetSkillRequestParams, GetSkillResult)
@@ -46,14 +49,16 @@ GET = Method("skills/get", GetSkillRequestParams, GetSkillResult)
 
 @dataclass(frozen=True)
 class _Member:
-    definition: Tool | Resource
-    binding: ToolBinding | ResourceBinding | None = None
+    definition: Tool | Resource | ResourceTemplate
+    binding: ToolBinding | ResourceBinding | ServerTemplate | None = None
     handler: object | None = None
 
     @property
     def key(self) -> tuple[str, str]:
         if isinstance(self.definition, Tool):
             return "tools", self.definition.name
+        if isinstance(self.definition, ResourceTemplate):
+            return "resourceTemplates", self.definition.uri_template
         return "resources", self.definition.uri
 
 
@@ -72,11 +77,24 @@ def _tool(item: Tool | Callable[..., Any]) -> _Member:
     return _Member(definition, ToolBinding(item), item)
 
 
-def _resource(
-    item: Resource | ServerResource, handler: object | None = None
-) -> _Member:
-    if isinstance(item, Resource):
+_Resource = Resource | ServerResource | ResourceTemplate | ServerTemplate
+
+
+def _resource(item: _Resource, handler: object | None = None) -> _Member:
+    if isinstance(item, (Resource, ResourceTemplate)):
         return _Member(item)
+    if isinstance(item, ServerTemplate):
+        template = ResourceTemplate(
+            uri_template=item.uri_template,
+            name=item.name,
+            title=item.title,
+            description=item.description,
+            mime_type=item.mime_type,
+            icons=item.icons,
+            annotations=item.annotations,
+            _meta=item.meta,
+        )
+        return _Member(template, item, handler if handler is not None else item)
     if not isinstance(item, ServerResource):
         raise TypeError(
             "Skill resources must be SDK resources or MCP Resource definitions"
@@ -97,7 +115,13 @@ def _resource(
 
 
 def _reader(uri: str, fn: Callable[..., Any]) -> _Member:
-    if "{" in uri or "}" in uri or signature(fn).parameters:
+    parsed = UriTemplate.parse(uri)
+    if parsed.variable_names:
+        template = ServerTemplate.from_function(fn, uri)
+        if set(template.parameters["properties"]) != set(parsed.variable_names):
+            raise ValueError("Mismatch between URI parameters and function parameters")
+        return _resource(template, fn)
+    if signature(fn).parameters:
         raise ValueError(
             "Use a concrete resource URI and a function with no parameters"
         )
@@ -112,7 +136,7 @@ class Skill:
         description: What the skill does and when to use it.
         instructions: The Markdown body of `SKILL.md`. Indentation common to every line is removed.
         tools: Functions or MCP tool definitions.
-        resources: SDK resources or MCP resource definitions.
+        resources: SDK resources, templates or their MCP definitions.
     """
 
     def __init__(
@@ -122,7 +146,7 @@ class Skill:
         instructions: str = "",
         *,
         tools: Sequence[Tool | Callable[..., Any]] = (),
-        resources: Sequence[Resource | ServerResource] = (),
+        resources: Sequence[_Resource] = (),
     ):
         self.definition = SkillDefinition(
             name=name, description=description, instructions=instructions
@@ -156,6 +180,13 @@ class Skill:
             return fn
 
         return register
+
+
+_LIST_FIELDS = {
+    "tools/list": ("tools", "name"),
+    "resources/list": ("resources", "uri"),
+    "resources/templates/list": ("resourceTemplates", "uriTemplate"),
+}
 
 
 class Skills(BaseSkills):
@@ -244,6 +275,8 @@ class Skills(BaseSkills):
                     server.add_tool(member.binding.fn)
                 elif isinstance(member.binding, ResourceBinding):
                     server.add_resource(member.binding.resource)
+                elif isinstance(member.binding, ServerTemplate):
+                    server._register_template(member.binding, member.handler)
             self._members[member.key] = member
         for skill in skills:
             self._by_uri[self._uris[skill]][member.key] = member
@@ -275,9 +308,8 @@ class Skills(BaseSkills):
         if ctx.method.startswith("skills/") and not enabled:
             raise MCPError(code=-32601, message="Skills revision 2 required")
         result = await call_next(ctx)
-        if enabled and ctx.method in ("tools/list", "resources/list"):
-            kind = ctx.method.split("/")[0]
-            key = "name" if kind == "tools" else "uri"
+        if enabled and ctx.method in _LIST_FIELDS:
+            kind, key = _LIST_FIELDS[ctx.method]
             result[kind] = [
                 item for item in result[kind] if (kind, item[key]) not in self._members
             ]
@@ -298,7 +330,26 @@ class MCPServer(BaseServer):
         super().__init__(*args, extensions=extensions, **kwargs)
         for extension in extensions:
             if isinstance(extension, Skills):
+                for member in extension._members.values():
+                    if isinstance(member.binding, ServerTemplate):
+                        self._register_template(member.binding, member.handler)
                 extension._servers.add(self)
+
+    def _register_template(self, template: ServerTemplate, handler: object) -> None:
+        if callable(handler):
+            self.resource(template.uri_template)(handler)
+        else:
+            self.resource(
+                template.uri_template,
+                name=template.name,
+                title=template.title,
+                description=template.description,
+                mime_type=template.mime_type,
+                icons=template.icons,
+                annotations=template.annotations,
+                meta=template.meta,
+                security=template.security,
+            )(template.fn)
 
 
 class SkillsV2Client(SkillsClient):

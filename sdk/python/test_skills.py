@@ -1,8 +1,10 @@
 import pytest
 from mcp import Client
 from mcp.server import MCPServer as StockServer
+from mcp.server.mcpserver.resources import ResourceTemplate as ServerTemplate
 from mcp.server.mcpserver.resources import TextResource
-from mcp_types import Resource, Tool
+from mcp.shared.uri_template import UriTemplate
+from mcp_types import Resource, ResourceTemplate, Tool
 
 from demo import server
 from mcp_skills_v2 import (
@@ -305,7 +307,7 @@ def test_resource_conflicts():
         ext.resource(resource.uri, skills=[b, a])(read_policy)
     with pytest.raises(ValueError, match="Conflicting"):
         b.resource("skill://a/SKILL.md")(read_policy)
-    with pytest.raises(ValueError, match="concrete"):
+    with pytest.raises(ValueError, match="Mismatch"):
         b.resource("shop://{id}")(read_policy)
     assert len(ext.resources()) == 2
 
@@ -331,3 +333,125 @@ async def test_skill_used_by_two_extensions():
     for shop, expected in zip(shops, [{"lookup", "local"}, {"lookup"}], strict=True):
         async with Client(shop) as client:
             assert {t.name for t in (await client.list_tools()).tools} == expected
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "stage",
+    ["constructor", "before_extension", "before_server", "after_server", "external"],
+)
+async def test_shared_template(stage):
+    uri = "shop://orders/{order_id}/delivery"
+
+    def delivery(order_id: str) -> str:
+        return f"Order {order_id}"
+
+    resources = []
+    if stage == "constructor":
+        resources = [
+            ServerTemplate.from_function(delivery, uri, name="status", title="Delivery")
+        ]
+    elif stage == "external":
+        resources = [
+            ResourceTemplate(
+                uri_template=uri,
+                name="delivery",
+                description="",
+                mime_type="text/plain",
+            )
+        ]
+    a = Skill("a", "First", resources=resources)
+    b = Skill("b", "Second", resources=resources)
+    if stage == "before_extension":
+        a.resource(uri)(delivery)
+        b.resource(uri)(delivery)
+    ext = Skills(a, b, Skill("guide", "Instructions only"))
+    if stage == "before_server":
+        ext.resource(uri, skills=[a, b])(delivery)
+    shop = MCPServer("Bookshop", extensions=[ext])
+    if stage == "after_server":
+        a.resource(uri)(delivery)
+        ext.resource(uri, skills=[b])(delivery)
+    if stage == "external":
+        assert not await shop.list_resource_templates()
+        shop.resource(uri)(delivery)
+
+    @shop.resource("shop://books/{isbn}")
+    def book(isbn: str) -> str:
+        return isbn
+
+    async with Client(shop) as client:
+        templates = (await client.list_resource_templates()).resource_templates
+        assert len(templates) == 2
+        flat = {t.uri_template: t for t in templates}
+        assert set(flat) == {uri, "shop://books/{isbn}"}
+        if stage == "constructor":
+            assert flat[uri].title == "Delivery"
+    async with Client(shop, extensions=[SkillsV2ClientExtension()]) as client:
+        api = client.extension(SkillsV2ClientExtension)
+        public = [flat["shop://books/{isbn}"]]
+        assert (await client.list_resource_templates()).resource_templates == public
+        for entry in (await api.list_skills()).skills:
+            result = await api.get_skill(entry.uri)
+            assert result.resources is None
+            assert result.skill.resources == entry.resources
+            if entry.name == "guide":
+                assert result.resource_templates is None
+                continue
+            assert result.resource_templates == [flat[uri]]
+            wire = result.model_dump(by_alias=True)
+            assert wire["resourceTemplates"][0]["uriTemplate"] == uri
+            expanded = UriTemplate.parse(
+                result.resource_templates[0].uri_template
+            ).expand({"order_id": "123"})
+            assert (await client.read_resource(expanded)).contents[
+                0
+            ].text == "Order 123"
+        assert (await client.list_resource_templates()).resource_templates == public
+
+
+@pytest.mark.anyio
+async def test_template_conflicts_and_invalid_parameters():
+    a, b = Skill("a", "First"), Skill("b", "Second")
+    ext = Skills(a, b)
+    shop = MCPServer("shop", extensions=[ext])
+    uri = "shop://books/{isbn}"
+
+    @a.resource(uri)
+    def book(isbn: str) -> str:
+        return isbn
+
+    with pytest.raises(ValueError, match="Duplicate"):
+
+        @b.resource(uri)
+        def other(isbn: str) -> str:
+            return "other"
+
+    with pytest.raises(ValueError, match="Repeated"):
+        ext.resource(uri, skills=[b, a])(book)
+    with pytest.raises(ValueError, match="Mismatch"):
+        a.resource("shop://orders/{order_id}")(book)
+    with pytest.raises(ValueError, match="default"):
+        a.resource("shop://books{?isbn}")(book)
+    b.resource(uri)(book)
+    assert len(await shop.list_resource_templates()) == 1
+
+
+@pytest.mark.anyio
+async def test_file_digest_covers_only_the_file():
+    refunds = Skill("refunds", "Process refunds", "Check the order.")
+    shop = MCPServer("shop", extensions=[Skills(refunds)])
+    async with Client(shop, extensions=[SkillsV2ClientExtension()]) as client:
+        api = client.extension(SkillsV2ClientExtension)
+        before = await api.get_skill("skill://refunds/SKILL.md")
+
+        @refunds.tool()
+        def issue_refund() -> str:
+            return "requested"
+
+        after = await api.get_skill(before.skill.uri)
+        assert before.tools is None
+        assert [t.name for t in after.tools] == ["issue_refund"]
+        assert before.skill.resources == after.skill.resources
+        verified = await api.read_file(after.skill)
+        assert verified.text.rstrip().endswith("Check the order.")

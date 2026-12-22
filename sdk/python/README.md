@@ -58,9 +58,9 @@ def store_policy() -> str:
     return "Return a book within 30 days of delivery."
 
 
-@shipping.resource("shop://delivery")
-def delivery_policy() -> str:
-    return "Delivery takes 3–5 days."
+@shipping.resource("shop://orders/{order_id}/delivery")
+def delivery_status(order_id: str) -> str:
+    return f"Order {order_id} arrives on Friday."
 
 
 @server.tool()
@@ -68,7 +68,7 @@ def store_hours() -> str:
     return "9–5"
 ```
 
-* Import `MCPServer` from `mcp_skills_v2` to put the decorators before or after server construction. This subclass registers new handlers with the SDK as you declare them. The stock SDK collects extension bindings once when it constructs the server.
+* Import `MCPServer` from `mcp_skills_v2` to put the decorators before or after server construction. This subclass registers new handlers with the SDK as you declare them. The stock SDK collects extension bindings once at construction and has no binding for resource templates. Use the subclass for template handlers.
 * Use `@server.tool()` and `@server.resource(uri)` for entries the agent should see immediately.
 
 ### Grouping existing tools and resources
@@ -93,7 +93,7 @@ shipping = Skill(
 skills_extension = Skills(refunds, shipping)
 ```
 
-Each skill can include the same function or resource once. If your server already handles calls and reads, pass `mcp_types.Tool` and `mcp_types.Resource` definitions to describe them.
+Each skill can include the same function or resource once. If your server already handles calls and reads, pass `mcp_types.Tool`, `mcp_types.Resource` or `mcp_types.ResourceTemplate` definitions to describe them.
 
 For skills on disk, pass the directory to `Skills` as shown in the [SDK guide](https://github.com/modelcontextprotocol/python-sdk/blob/v2.4.1/docs/advanced/skills.md#serving-a-skill).
 
@@ -119,6 +119,7 @@ async def main():
             print((await api.read_file(result.skill)).text)
             print([tool.name for tool in result.tools or []])
             print([resource.uri for resource in result.resources or []])
+            print([t.uri_template for t in result.resource_templates or []])
 
 
 anyio.run(main)
@@ -126,14 +127,13 @@ anyio.run(main)
 
 `read_file` **verifies** each file before returning it. It checks that the entry lists the file, and compares the file's size and digest with the entry. For `SKILL.md`, it compares the frontmatter too. If a check fails, you get a `SkillVerificationError`.
 
+Each digest covers one file’s contents. The server sends primitive definitions separately, so adding `issue_refund` to the refunds skill leaves the digest of `SKILL.md` unchanged.
+
 ## What changes in revision 2?
 
-* `skills/list` and the `skill` field of `skills/get` stay unchanged. In particular, `skill.resources` still describes the skill's files and their digests.
-* `skills/get` can also return `tools` and `resources` alongside `skill`. These optional arrays contain MCP definitions from the server. The file digests don't cover them.
-* `tools/list` and `resources/list` omit grouped entries even after a read. Follow pagination cursors through empty pages. Clients without revision 2 get the full lists. Skills requests require matching revisions.
-* Call tools by name and read resources by URI. A caller can do either before reading the skill, so check access in each handler.
-* The SDK may warn that `lookup_order` is missing from its tool list. The demo checks the output against the retrieved schema. Look for `Order 123: shipped` in the final line.
+* `skills/get` can return `tools`, `resources` and `resourceTemplates` alongside `skill`. These optional arrays describe the primitives associated with the skill.
+* `tools/list`, `resources/list` and `resources/templates/list` omit primitives associated with skills. Clients without revision 2 get the full lists.
 
-This prototype groups concrete resources. Resource templates and prompts retain ordinary SDK discovery. Prompt grouping is deferred because MCP Python 2.4.0 has no prompt binding hook for extensions.
+**Deferred:** Prompt grouping. MCP Python 2.4.0 has no prompt binding hook for extensions.
 
 Adapted from the MCP Python SDK [Skills guide](https://github.com/modelcontextprotocol/python-sdk/blob/v2.4.1/docs/advanced/skills.md) and [examples](https://github.com/modelcontextprotocol/python-sdk/tree/v2.4.1/docs_src/skills). See the [SDK license](LICENSE.python-sdk).
