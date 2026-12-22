@@ -19,11 +19,11 @@ shipping = Skill(
     "Manage shipments",
     instructions="Check the order before tracking a shipment.",
 )
-extension = Skills(refunds, shipping)
-server = MCPServer("Bookshop", extensions=[extension])
+skills_extension = Skills(refunds, shipping)
+server = MCPServer("Bookshop", extensions=[skills_extension])
 
 
-@extension.tool(skills=[refunds, shipping])
+@skills_extension.tool(skills=[refunds, shipping])
 def lookup_order(order_id: str) -> str:
     """Look up an order."""
     return f"Order {order_id}: shipped"
@@ -35,12 +35,12 @@ def issue_refund(order_id: str) -> str:
     return f"Requested for {order_id}"
 
 
-@extension.tool(skills=[shipping])
+@shipping.tool()
 def track_shipment(order_id: str) -> str:
     return f"Shipment for {order_id}: in transit"
 
 
-@extension.resource("shop://policy", skills=[refunds, shipping])
+@skills_extension.resource("shop://policy", skills=[refunds, shipping])
 def store_policy() -> str:
     return "Return a book within 30 days of delivery."
 

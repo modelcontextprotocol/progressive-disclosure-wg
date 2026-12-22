@@ -17,48 +17,7 @@ uv run --frozen pytest -q
 
 ## Serving a skill
 
-Your bookshop server has tools to look up an order and request a refund. The agent also needs your returns policy and the steps to follow, which are too long for a tool description. Put them in a skill, in its own directory:
-
-```text
-server.py
-skills/
-└── refunds/
-    ├── SKILL.md
-    └── references/
-        └── policy.md
-```
-
-`SKILL.md` follows the [Agent Skills](https://agentskills.io/) format. Its YAML **frontmatter** has a `name`, which must match the directory name, and a `description`:
-
-```markdown
----
-name: refunds
-description: Handle a refund. Use when a customer wants to return a book.
----
-
-1. Ask for the order number and the reason for the return.
-2. Call `lookup_order`, and check the order against `references/policy.md`.
-3. If it qualifies, confirm the amount with the customer, then call `issue_refund`.
-4. If it doesn't, tell the customer which rule applies.
-```
-
-Write your returns policy in `references/policy.md`, then pass the `skills/` directory to `Skills`.
-
-```python
-from pathlib import Path
-
-from mcp_skills_v2 import MCPServer, Skills
-
-mcp = MCPServer("Bookshop", extensions=[Skills(Path(__file__).parent / "skills")])
-```
-
-* Every directory with a `SKILL.md` is a skill, at any depth. To load skills from more than one path, write `Skills(first, second)`.
-* Every file in a skill becomes a resource, such as `skill://refunds/references/policy.md`. Hidden files like `.env` are left out, and a symlink raises `ValueError` by default.
-* The files are read once, at startup. Restart the server to pick up an edit.
-
-## Writing a skill in Python
-
-To build a skill from your code or data, create a `Skill` and pass it to `Skills`. The SDK writes the `SKILL.md`, with `instructions` as its body.
+In Bookshop, refunds and shipping both need the order lookup and store policy. Declare each once and pass both skills to the decorator. Register `issue_refund` directly on `refunds` because only that skill needs it.
 
 ```python
 from mcp_skills_v2 import MCPServer, Skill, Skills
@@ -73,11 +32,11 @@ shipping = Skill(
     "Manage shipments",
     instructions="Check the order before tracking a shipment.",
 )
-extension = Skills(refunds, shipping)
-server = MCPServer("Bookshop", extensions=[extension])
+skills_extension = Skills(refunds, shipping)
+server = MCPServer("Bookshop", extensions=[skills_extension])
 
 
-@extension.tool(skills=[refunds, shipping])
+@skills_extension.tool(skills=[refunds, shipping])
 def lookup_order(order_id: str) -> str:
     """Look up an order."""
     return f"Order {order_id}: shipped"
@@ -89,12 +48,12 @@ def issue_refund(order_id: str) -> str:
     return f"Requested for {order_id}"
 
 
-@extension.tool(skills=[shipping])
+@shipping.tool()
 def track_shipment(order_id: str) -> str:
     return f"Shipment for {order_id}: in transit"
 
 
-@extension.resource("shop://policy", skills=[refunds, shipping])
+@skills_extension.resource("shop://policy", skills=[refunds, shipping])
 def store_policy() -> str:
     return "Return a book within 30 days of delivery."
 
@@ -109,10 +68,12 @@ def store_hours() -> str:
     return "9–5"
 ```
 
-* Use `@refunds.tool()` or `@shipping.resource(uri)` for one skill. Use the extension decorators to share a function across skills.
 * Import `MCPServer` from `mcp_skills_v2` to put the decorators before or after server construction. This subclass registers new handlers with the SDK as you declare them. The stock SDK collects extension bindings once when it constructs the server.
 * Use `@server.tool()` and `@server.resource(uri)` for entries the agent should see immediately.
-* To group existing functions and resources, pass them directly. For example, a workflow generator could use the following in place of the decorators.
+
+### Grouping existing tools and resources
+
+If you already have functions and resources, pass them directly to `Skill`. A workflow generator can use this form in place of the decorators.
 
 ```python
 from mcp.server.mcpserver.resources import TextResource
@@ -129,10 +90,12 @@ shipping = Skill(
     tools=[lookup_order, track_shipment],
     resources=[policy],
 )
-extension = Skills(refunds, shipping)
+skills_extension = Skills(refunds, shipping)
 ```
 
 Each skill can include the same function or resource once. If your server already handles calls and reads, pass `mcp_types.Tool` and `mcp_types.Resource` definitions to describe them.
+
+For skills on disk, pass the directory to `Skills` as shown in the [SDK guide](https://github.com/modelcontextprotocol/python-sdk/blob/v2.4.1/docs/advanced/skills.md#serving-a-skill).
 
 ## Using skills in your agent
 
