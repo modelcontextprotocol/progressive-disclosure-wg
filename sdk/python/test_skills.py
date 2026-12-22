@@ -24,7 +24,7 @@ async def test_stateless():
         assert supports_v2(c.server_capabilities)
         api = c.extension(SkillsV2ClientExtension)
         assert [t.name for t in (await c.list_tools()).tools] == ["store_hours"]
-        result = await c.call_tool("issue_refund", {"order": "123"})
+        result = await c.call_tool("issue_refund", {"order_id": "123"})
         assert not result.is_error
         entries = {s.name: s for s in (await api.list_skills()).skills}
         assert entries.keys() == {"refunds", "shipping"}
@@ -36,10 +36,10 @@ async def test_stateless():
         assert refunds_tools.keys() == {"lookup_order", "issue_refund"}
         assert shipping_tools.keys() == {"lookup_order", "track_shipment"}
         assert refunds_tools["lookup_order"] == shipping_tools["lookup_order"]
-        assert not (await c.call_tool("lookup_order", {"order": "123"})).is_error
+        assert not (await c.call_tool("lookup_order", {"order_id": "123"})).is_error
         tool = refunds_tools["issue_refund"]
         assert tool.name == "issue_refund" and tool.input_schema["required"] == [
-            "order"
+            "order_id"
         ]
         validate_output(tool, result)
         with pytest.raises(ValueError):
@@ -151,3 +151,70 @@ async def test_shared_binding():
         ).tools
         assert not (await c.list_tools()).tools
         assert not (await c.call_tool("shared", {})).is_error
+
+
+@pytest.mark.anyio
+async def test_constructor_and_extension_decorator_are_equivalent():
+    def lookup(order_id: str) -> str:
+        return order_id
+
+    explicit = Skills(
+        Skill("a", "First", tools=[lookup]), Skill("b", "Second", tools=[lookup])
+    )
+    a, b = Skill("a", "First"), Skill("b", "Second")
+    decorated = Skills(a, b)
+    assert decorated.tool(skills=[a, b])(lookup) is lookup
+    a, b = Skill("a", "First", tools=[lookup]), Skill("b", "Second")
+    mixed = Skills(a, b)
+    mixed.tool(skills=[b])(lookup)
+
+    async def exercise(ext):
+        fixture = MCPServer("shop", extensions=[ext])
+        assert len(ext.tools()) == 1
+        async with Client(fixture, extensions=[SkillsV2ClientExtension()]) as client:
+            api = client.extension(SkillsV2ClientExtension)
+            assert not (await client.list_tools()).tools
+            definitions = {
+                entry.uri: (await api.get_skill(entry.uri)).tools
+                for entry in (await api.list_skills()).skills
+            }
+            assert len(definitions) == 2
+            assert all(
+                [t.name for t in tools] == ["lookup"] for tools in definitions.values()
+            )
+            result = await client.call_tool("lookup", {"order_id": "123"})
+            assert not result.is_error
+            return definitions, result.content
+
+    expected = await exercise(explicit)
+    assert await exercise(decorated) == expected
+    assert await exercise(mixed) == expected
+
+
+def test_decorator_rejects_invalid_membership_without_partial_registration():
+    a, b = Skill("a", "First"), Skill("b", "Second")
+    ext = Skills(a, b)
+
+    def lookup() -> int:
+        return 1
+
+    for targets in ([], [a, a], [a, Skill("b", "Second")]):
+        with pytest.raises(ValueError):
+            ext.tool(skills=targets)(lookup)
+    assert not ext.tools()
+    ext.tool(skills=[b])(lookup)
+    with pytest.raises(ValueError, match="Repeated"):
+        ext.tool(skills=[a, b])(lookup)
+    ext.tool(skills=[a])(lookup)
+    assert len(ext.tools()) == 1
+
+
+def test_no_late_registration():
+    a = Skill("a", "First")
+    ext = Skills(a)
+    MCPServer("shop", extensions=[ext])
+    with pytest.raises(RuntimeError, match="before constructing"):
+
+        @ext.tool(skills=[a])
+        def late() -> int:
+            return 1

@@ -14,15 +14,38 @@ uv run --frozen pytest -q
 
 ## Shared tools and workflow membership
 
-Declare membership on each skill. The Bookshop example in [demo.py](demo.py) uses Python functions.
+Create the extension, declare each tool's memberships, then construct the server. The SDK collects extension bindings during server construction. Use `@server.tool()` for tools that should always be visible.
 
 ```python
-refunds = Skill("refunds", "Process refunds", tools=[lookup_order, issue_refund])
-shipping = Skill("shipping", "Manage shipments", tools=[lookup_order, track_shipment])
-server = MCPServer("Bookshop", extensions=[Skills(refunds, shipping)])
+from mcp.server import MCPServer
+from mcp_skills_v2 import Skill, Skills
+
+refunds = Skill("refunds", "Process refunds")
+shipping = Skill("shipping", "Manage shipments")
+extension = Skills(refunds, shipping)
+
+@extension.tool(skills=[refunds, shipping])
+def lookup_order(order_id: str) -> str:
+    return f"Order {order_id}: shipped"
+
+@extension.tool(skills=[refunds])
+def issue_refund(order_id: str) -> str:
+    return f"Requested for {order_id}"
+
+@extension.tool(skills=[shipping])
+def track_shipment(order_id: str) -> str:
+    return f"Shipment for {order_id}: in transit"
+
+server = MCPServer("Bookshop", extensions=[extension])
+
+@server.tool()
+def store_hours() -> str:
+    return "9–5"
 ```
 
-The demo also registers `store_hours` with `@server.tool()`. For a client using revision 2, the server's `tools/list` always returns just that tool. The client combines it with the definitions from the skills it has read.
+The decorator takes one or more distinct `Skill` objects from this extension. Use the same instances you passed to `Skills`. The [runnable demo](demo.py) shows registration and client discovery.
+
+For a client using revision 2, this server's `tools/list` always returns just `store_hours`. The client combines it with the definitions from the skills it has read.
 
 | Skills read | Callable tools shown by the demo client |
 |---|---|
@@ -33,7 +56,17 @@ The demo also registers `store_hours` with `@server.tool()`. For a client using 
 
 Each `skills/get` carries the full definition of `lookup_order`. The demo verifies the Markdown and merges identical definitions by name within the server. The call uses `lookup_order` alone. The SDK may warn that the tool is absent from its flat schema cache. The example checks the result against the retrieved schema with `validate_output`.
 
-Use `tools=[]` or omit the argument for an instructions-only skill. The `@skill.tool()` decorator appends a function to the same list before constructing `Skills`. Reuse the same function object across skills to register a single handler. A low-level server can instead pass existing `mcp_types.Tool` definitions in each list and retain its own dispatcher. Repeated names within a skill, conflicting definitions and different functions with the same name are rejected.
+### Existing tools and generated workflows
+
+When functions or MCP definitions already exist, supply membership on each skill. Given the same three functions, the following alternative registers the same tools.
+
+```python
+refunds = Skill("refunds", "Process refunds", tools=[lookup_order, issue_refund])
+shipping = Skill("shipping", "Manage shipments", tools=[lookup_order, track_shipment])
+extension = Skills(refunds, shipping)
+```
+
+Both styles can be combined in one extension. Declare each skill–tool pair once. Use `tools=[]` or omit the argument for an instructions-only skill. The `@skill.tool()` decorator appends a function to the same list before constructing `Skills`. Reuse the same function object across skills to register a single handler. A low-level server can instead pass existing `mcp_types.Tool` definitions in each list and retain its own dispatcher. Repeated names within a skill, conflicting definitions and different functions with the same name are rejected.
 
 ### What about nested skills?
 

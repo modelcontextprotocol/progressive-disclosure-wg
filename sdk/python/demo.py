@@ -6,35 +6,38 @@ from mcp.server import MCPServer
 
 from mcp_skills_v2 import Skill, Skills, SkillsV2ClientExtension, validate_output
 
-
-def lookup_order(order: str) -> str:
-    """Look up an order."""
-    return f"Order {order}: shipped"
-
-
-def issue_refund(order: str) -> str:
-    """Request a refund."""
-    return f"Requested for {order}"
-
-
-def track_shipment(order: str) -> str:
-    """Check a shipment."""
-    return f"Shipment for {order}: in transit"
-
-
 refunds = Skill(
     "refunds",
     "Process refunds",
     instructions="Check the order before requesting a refund.",
-    tools=[lookup_order, issue_refund],
 )
 shipping = Skill(
     "shipping",
     "Manage shipments",
     instructions="Check the order before tracking a shipment.",
-    tools=[lookup_order, track_shipment],
 )
-server = MCPServer("Bookshop", extensions=[Skills(refunds, shipping)])
+extension = Skills(refunds, shipping)
+
+
+@extension.tool(skills=[refunds, shipping])
+def lookup_order(order_id: str) -> str:
+    """Look up an order."""
+    return f"Order {order_id}: shipped"
+
+
+@extension.tool(skills=[refunds])
+def issue_refund(order_id: str) -> str:
+    """Request a refund."""
+    return f"Requested for {order_id}"
+
+
+@extension.tool(skills=[shipping])
+def track_shipment(order_id: str) -> str:
+    """Check a shipment."""
+    return f"Shipment for {order_id}: in transit"
+
+
+server = MCPServer("Bookshop", extensions=[extension])
 
 
 @server.tool()
@@ -46,18 +49,18 @@ def store_hours() -> str:
 async def main():
     async with Client(server, extensions=[SkillsV2ClientExtension()]) as client:
         api = client.extension(SkillsV2ClientExtension)
-        print("Top level:", [t.name for t in (await client.list_tools()).tools])
-        # This demo has one server. Deduplicate by server and name across servers.
-        visible = {}
+        # This demo has one server. Across servers, key by server and name.
+        visible = {t.name: t for t in (await client.list_tools()).tools}
+        print("Top level:", sorted(visible))
         for entry in (await api.list_skills()).skills:
             result = await api.get_skill(entry.uri)
             print((await api.read_file(result.skill)).text)
             for tool in result.tools or []:
                 if visible.setdefault(tool.name, tool) != tool:
                     raise ValueError(f"Conflicting tool: {tool.name}")
-            print("Workflow tools so far:", sorted(visible))
+            print("Visible tools:", sorted(visible))
 
-        response = await client.call_tool("lookup_order", {"order": "123"})
+        response = await client.call_tool("lookup_order", {"order_id": "123"})
         validate_output(visible["lookup_order"], response)
         print(response.content)
 

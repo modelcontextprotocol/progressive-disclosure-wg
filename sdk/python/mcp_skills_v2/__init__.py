@@ -1,7 +1,7 @@
 """Experimental Skills revision 2, on the public MCP 2.4 extension API."""
 
 from collections.abc import Callable, Sequence
-from typing import Any
+from typing import Any, TypeVar
 
 from mcp import Client, Method
 from mcp.extensions.skills.catalog import SkillCatalog, SkillSource
@@ -14,6 +14,8 @@ from mcp.server.extension import ToolBinding
 from mcp.server.mcpserver.tools import Tool as FunctionTool
 from mcp.shared.exceptions import MCPError
 from mcp_types import Tool
+
+_Fn = TypeVar("_Fn", bound=Callable[..., Any])
 
 ID = BaseSkills.identifier
 REVISION = "2"
@@ -64,38 +66,66 @@ class Skills(BaseSkills):
         )
         super().__init__(catalog)
         self.bindings: dict[str, ToolBinding] = {}
-        self.by_uri: dict[str, list[Tool]] = {}
+        self.by_uri: dict[str, dict[str, Tool]] = {}
         self.definitions: dict[str, Tool] = {}
+        self._uris: dict[Skill, str] = {}
+        self._registered = False
         for source in sources:
-            if not isinstance(source, Skill):
-                continue
-            (uri,) = SkillCatalog(source.definition).skills
-            members: dict[str, Tool] = {}
-            for item in source.tools:
-                tool = item if isinstance(item, Tool) else self._bind(item)
-                if tool.name in members:
-                    raise ValueError(f"Repeated tool in {uri}")
-                if self.definitions.setdefault(tool.name, tool) != tool:
-                    raise ValueError(f"Conflicting definitions for {tool.name}")
-                members[tool.name] = tool
-            self.by_uri[uri] = list(members.values())
+            if isinstance(source, Skill):
+                (uri,) = SkillCatalog(source.definition).skills
+                self._uris[source] = uri
+                self.by_uri[uri] = {}
+                for item in source.tools:
+                    self._register(item, [uri])
 
-    def _bind(self, fn: Callable[..., Any]) -> Tool:
-        if not callable(fn):
-            raise TypeError("Skill tools must be callables or MCP Tool definitions")
-        info = FunctionTool.from_function(fn)
-        existing = self.bindings.get(info.name)
-        if existing is not None:
-            if existing.fn is not fn:
+    def tool(self, *, skills: Sequence[Skill]) -> Callable[[_Fn], _Fn]:
+        """Bind one function to one or more skills before constructing MCPServer."""
+        if not skills:
+            raise ValueError("Specify at least one skill or use @server.tool()")
+        if any(skill not in self._uris for skill in skills):
+            raise ValueError("Use the Skill instances passed to this extension")
+        uris = [self._uris[skill] for skill in skills]
+        if len(set(uris)) != len(uris):
+            raise ValueError("Repeated skill in tool registration")
+
+        def register(fn: _Fn) -> _Fn:
+            if self._registered:
+                raise RuntimeError(
+                    "Register skill tools before constructing the server"
+                )
+            self._register(fn, uris)
+            return fn
+
+        return register
+
+    def _register(self, item: Tool | Callable[..., Any], uris: Sequence[str]) -> None:
+        if isinstance(item, Tool):
+            tool = item
+        elif callable(item):
+            info = FunctionTool.from_function(item)
+            existing = self.bindings.get(info.name)
+            if existing is not None and existing.fn is not item:
                 raise ValueError(f"Duplicate tool {info.name}")
-            return self.definitions[info.name]
-        self.bindings[info.name] = ToolBinding(fn)
-        return Tool(
-            name=info.name,
-            description=info.description,
-            input_schema=info.parameters,
-            output_schema=info.output_schema,
-        )
+            tool = Tool(
+                name=info.name,
+                description=info.description,
+                input_schema=info.parameters,
+                output_schema=info.output_schema,
+            )
+        else:
+            raise TypeError("Skill tools must be callables or MCP Tool definitions")
+
+        # Validate every target before changing the catalog or installing a handler.
+        for uri in uris:
+            if tool.name in self.by_uri[uri]:
+                raise ValueError(f"Repeated tool in {uri}")
+        if self.definitions.get(tool.name, tool) != tool:
+            raise ValueError(f"Conflicting definitions for {tool.name}")
+        if not isinstance(item, Tool) and tool.name not in self.bindings:
+            self.bindings[tool.name] = ToolBinding(item)
+        self.definitions[tool.name] = tool
+        for uri in uris:
+            self.by_uri[uri][tool.name] = tool
 
     def tools(self):
         return list(self.bindings.values())
@@ -104,6 +134,9 @@ class Skills(BaseSkills):
         return {**super().settings(), "revision": REVISION}
 
     def middleware_layers(self):
+        # MCPServer has already copied our bindings when it installs middleware.
+        # on_extensions_registered runs later, when the server starts.
+        self._registered = True
         return [self.disclose]
 
     async def disclose(self, ctx, call_next):
@@ -120,7 +153,7 @@ class Skills(BaseSkills):
             if tools:
                 result["tools"] = [
                     t.model_dump(mode="json", by_alias=True, exclude_none=True)
-                    for t in tools
+                    for t in tools.values()
                 ]
         return result
 
