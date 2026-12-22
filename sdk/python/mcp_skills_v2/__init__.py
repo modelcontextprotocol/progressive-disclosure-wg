@@ -1,4 +1,4 @@
-"""The Skills extension (SEP-2640), experimental revision 2."""
+"""A prototype for extending MCP Skills (SEP-2640) with tool and resource discovery."""
 
 from __future__ import annotations
 
