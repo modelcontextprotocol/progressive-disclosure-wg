@@ -15,8 +15,6 @@ uv run --frozen python demo.py
 uv run --frozen pytest -q
 ```
 
-The agent sees `store_hours` up front. Reading refunds adds `lookup_order`, `issue_refund` and the store policy. Reading shipping adds shipment tracking and delivery information. Both skills share the same order lookup and policy.
-
 ## Serving a skill
 
 Your bookshop server has tools to look up an order and request a refund. The agent also needs your returns policy and the steps to follow, which are too long for a tool description. Put them in a skill, in its own directory:
