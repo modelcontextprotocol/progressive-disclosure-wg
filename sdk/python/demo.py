@@ -1,10 +1,13 @@
-"""Two independent workflows share one server-local lookup tool."""
-
 import anyio
 from mcp import Client
-from mcp.server import MCPServer
 
-from mcp_skills_v2 import Skill, Skills, SkillsV2ClientExtension, validate_output
+from mcp_skills_v2 import (
+    MCPServer,
+    Skill,
+    Skills,
+    SkillsV2ClientExtension,
+    validate_output,
+)
 
 refunds = Skill(
     "refunds",
@@ -17,6 +20,7 @@ shipping = Skill(
     instructions="Check the order before tracking a shipment.",
 )
 extension = Skills(refunds, shipping)
+server = MCPServer("Bookshop", extensions=[extension])
 
 
 @extension.tool(skills=[refunds, shipping])
@@ -25,41 +29,49 @@ def lookup_order(order_id: str) -> str:
     return f"Order {order_id}: shipped"
 
 
-@extension.tool(skills=[refunds])
+@refunds.tool()
 def issue_refund(order_id: str) -> str:
-    """Request a refund."""
+    """Ask the shop to refund an order."""
     return f"Requested for {order_id}"
 
 
 @extension.tool(skills=[shipping])
 def track_shipment(order_id: str) -> str:
-    """Check a shipment."""
     return f"Shipment for {order_id}: in transit"
 
 
-server = MCPServer("Bookshop", extensions=[extension])
+@extension.resource("shop://policy", skills=[refunds, shipping])
+def store_policy() -> str:
+    return "Return a book within 30 days of delivery."
+
+
+@shipping.resource("shop://delivery")
+def delivery_policy() -> str:
+    return "Delivery takes 3–5 days."
 
 
 @server.tool()
 def store_hours() -> str:
-    """Available without opening either skill."""
     return "9–5"
 
 
 async def main():
     async with Client(server, extensions=[SkillsV2ClientExtension()]) as client:
         api = client.extension(SkillsV2ClientExtension)
-        # This demo has one server. Across servers, key by server and name.
         visible = {t.name: t for t in (await client.list_tools()).tools}
         print("Top level:", sorted(visible))
         for entry in (await api.list_skills()).skills:
             result = await api.get_skill(entry.uri)
             print((await api.read_file(result.skill)).text)
+            for resource in result.resources or []:
+                print("Resource:", resource.uri)
             for tool in result.tools or []:
                 if visible.setdefault(tool.name, tool) != tool:
                     raise ValueError(f"Conflicting tool: {tool.name}")
             print("Visible tools:", sorted(visible))
 
+        policy = await client.read_resource("shop://policy")
+        print(policy.contents[0].text)
         response = await client.call_tool("lookup_order", {"order_id": "123"})
         validate_output(visible["lookup_order"], response)
         print(response.content)

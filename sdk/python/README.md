@@ -1,20 +1,12 @@
-# Discover MCP tools through Skills
+# Skills
 
-Can a client find the tools for a refund without loading every shipping tool?
-This Python prototype lets a server return tool definitions alongside a skill.
-In the Bookshop example, refunds and shipping share one order lookup. Each
-workflow also has one action of its own.
+A **skill** is a directory of instructions that teaches an agent how to do one job. The agent sees its name and description up front, and reads the rest only when it needs it.
 
-This is a working group experiment based on the Skills extension (SEP-2640).
-The revision flag, the extra field on `skills/get` and the incomplete
-`tools/list` are proposals.
+The [Skills extension](https://modelcontextprotocol.io/extensions/skills/overview) lets your server ship skills next to the tools they describe.
 
-## Run the Bookshop demo
+> **Working group prototype.** Revision 2 also lets a skill describe the tools and resources an agent needs for a job. This is an experiment based on [SEP-2640](https://github.com/modelcontextprotocol/modelcontextprotocol/issues/2640).
 
-From the repository root on this branch, use [uv](https://docs.astral.sh/uv/)
-to run the client and server in the same process. The demo uses mock orders
-and the published MCP Python SDK 2.4.0. You don't need an SDK checkout,
-a model or API keys.
+Run the [Bookshop example](demo.py) from the repository root with [uv](https://docs.astral.sh/uv/). The client and server run in the same process.
 
 ```sh
 cd sdk/python
@@ -23,48 +15,79 @@ uv run --frozen python demo.py
 uv run --frozen pytest -q
 ```
 
-Watch the client's tool list grow as it reads each skill.
+The agent sees `store_hours` up front. Reading refunds adds `lookup_order`, `issue_refund` and the store policy. Reading shipping adds shipment tracking and delivery information. Both skills share the same order lookup and policy.
 
-| Step | Tools the client has discovered |
-| --- | --- |
-| Connect | `store_hours` |
-| Read refunds | `store_hours`, `lookup_order`, `issue_refund` |
-| Read shipping too | `store_hours`, `lookup_order`, `issue_refund`, `track_shipment` |
+## Serving a skill
 
-The client keeps one copy of `lookup_order` and calls it with
-`{"order_id": "123"}`. Look for **Order 123: shipped** in the final line.
+Your bookshop server has tools to look up an order and request a refund. The agent also needs your returns policy and the steps to follow, which are too long for a tool description. Put them in a skill, in its own directory:
 
-**Expect an SDK warning** that `lookup_order` is missing from the server's
-tool list. The SDK looks there for output schemas. [The demo](demo.py)
-uses `validate_output` to check the result against the schema from the skill.
+```text
+server.py
+skills/
+└── refunds/
+    ├── SKILL.md
+    └── references/
+        └── policy.md
+```
 
-**Try it yourself.** In the loop in `demo.py`, skip the refunds entry with
-`if entry.name == "refunds": continue` before calling `get_skill`. You should
-still see the order status, but `issue_refund` should never appear.
+`SKILL.md` follows the [Agent Skills](https://agentskills.io/) format. Its YAML **frontmatter** has a `name`, which must match the directory name, and a `description`:
 
-## Put a tool in more than one skill
+```markdown
+---
+name: refunds
+description: Handle a refund. Use when a customer wants to return a book.
+---
 
-Use the same `Skill` objects when creating the extension and decorating
-functions. Finish registering skill tools **before** constructing
-`MCPServer`, which collects their handlers. Use `@server.tool()` for tools
-everyone should see immediately.
+1. Ask for the order number and the reason for the return.
+2. Call `lookup_order`, and check the order against `references/policy.md`.
+3. If it qualifies, confirm the amount with the customer, then call `issue_refund`.
+4. If it doesn't, tell the customer which rule applies.
+```
+
+Write your returns policy in `references/policy.md`, then pass the `skills/` directory to `Skills`.
 
 ```python
-from mcp.server import MCPServer
-from mcp_skills_v2 import Skill, Skills
+from pathlib import Path
 
-refunds = Skill("refunds", "Process refunds")
-shipping = Skill("shipping", "Manage shipments")
+from mcp_skills_v2 import MCPServer, Skills
+
+mcp = MCPServer("Bookshop", extensions=[Skills(Path(__file__).parent / "skills")])
+```
+
+* Every directory with a `SKILL.md` is a skill, at any depth. To load skills from more than one path, write `Skills(first, second)`.
+* Every file in a skill becomes a resource, such as `skill://refunds/references/policy.md`. Hidden files like `.env` are left out, and a symlink raises `ValueError` by default.
+* The files are read once, at startup. Restart the server to pick up an edit.
+
+## Writing a skill in Python
+
+To build a skill from your code or data, create a `Skill` and pass it to `Skills`. The SDK writes the `SKILL.md`, with `instructions` as its body.
+
+```python
+from mcp_skills_v2 import MCPServer, Skill, Skills
+
+refunds = Skill(
+    "refunds",
+    "Process refunds",
+    instructions="Check the order before requesting a refund.",
+)
+shipping = Skill(
+    "shipping",
+    "Manage shipments",
+    instructions="Check the order before tracking a shipment.",
+)
 extension = Skills(refunds, shipping)
+server = MCPServer("Bookshop", extensions=[extension])
 
 
 @extension.tool(skills=[refunds, shipping])
 def lookup_order(order_id: str) -> str:
+    """Look up an order."""
     return f"Order {order_id}: shipped"
 
 
-@extension.tool(skills=[refunds])
+@refunds.tool()
 def issue_refund(order_id: str) -> str:
+    """Ask the shop to refund an order."""
     return f"Requested for {order_id}"
 
 
@@ -73,7 +96,14 @@ def track_shipment(order_id: str) -> str:
     return f"Shipment for {order_id}: in transit"
 
 
-server = MCPServer("Bookshop", extensions=[extension])
+@extension.resource("shop://policy", skills=[refunds, shipping])
+def store_policy() -> str:
+    return "Return a book within 30 days of delivery."
+
+
+@shipping.resource("shop://delivery")
+def delivery_policy() -> str:
+    return "Delivery takes 3–5 days."
 
 
 @server.tool()
@@ -81,95 +111,70 @@ def store_hours() -> str:
     return "9–5"
 ```
 
-### Group existing tools or generate workflows
-
-If the three functions already exist, you can group them directly. Use this
-in place of the skill decorators above, then pass `extension` to `MCPServer`.
+* Use `@refunds.tool()` or `@shipping.resource(uri)` for one skill. Use the extension decorators to share a function across skills.
+* Import `MCPServer` from `mcp_skills_v2` to put the decorators before or after server construction. This subclass registers new handlers with the SDK as you declare them. The stock SDK collects extension bindings once when it constructs the server.
+* Use `@server.tool()` and `@server.resource(uri)` for entries the agent should see immediately.
+* To group existing functions and resources, pass them directly. For example, a workflow generator could use the following in place of the decorators.
 
 ```python
-refunds = Skill("refunds", "Process refunds", tools=[lookup_order, issue_refund])
-shipping = Skill("shipping", "Manage shipments", tools=[lookup_order, track_shipment])
+from mcp.server.mcpserver.resources import TextResource
+
+policy = TextResource(
+    uri="shop://policy", text="Return a book within 30 days of delivery."
+)
+refunds = Skill(
+    "refunds", "Process refunds", tools=[lookup_order, issue_refund], resources=[policy]
+)
+shipping = Skill(
+    "shipping",
+    "Manage shipments",
+    tools=[lookup_order, track_shipment],
+    resources=[policy],
+)
 extension = Skills(refunds, shipping)
 ```
 
-- Reuse the same function in several skills to register one handler. You can
-  mix both styles if you declare each tool only once per skill. Conflicting
-  definitions or different functions with the same name raise an error.
-- If your server already dispatches calls, pass `mcp_types.Tool` definitions
-  in `tools`. The extension advertises them and leaves dispatch to your server.
-- For instructions alone, omit `tools`.
+Each skill can include the same function or resource once. If your server already handles calls and reads, pass `mcp_types.Tool` and `mcp_types.Resource` definitions to describe them.
 
-If you prefer `@refunds.tool()`, use it **before** creating `Skills`. The
-extension copies the tool list at construction. Using that decorator later
-raises an error. Once you have an extension, use
-`@extension.tool(skills=[refunds])` until you create the server.
+## Using skills in your agent
 
-Skills can overlap without nesting. Reading refunds never loads shipping.
-If two workflows need the same prerequisite, include it in both. The
-prototype doesn't follow references to other skills in the instructions.
+If you're building the agent, you need to tell the model which skills exist, and give it a tool that reads them.
 
-## What changes on the wire?
+Register `SkillsV2ClientExtension` and use the URI of a skill to fetch its entry.
 
-Both peers advertise the existing extension identifier with the proposed
-string revision `"2"` in their capabilities. The server also retains settings
-such as `directoryRead`.
+```python
+import anyio
+from mcp import Client
 
-```json
-{"extensions": {"io.modelcontextprotocol/skills": {"revision": "2"}}}
+from demo import server
+from mcp_skills_v2 import SkillsV2ClientExtension
+
+
+async def main():
+    async with Client(server, extensions=[SkillsV2ClientExtension()]) as client:
+        api = client.extension(SkillsV2ClientExtension)
+        for entry in (await api.list_skills()).skills:
+            result = await api.get_skill(entry.uri)
+            print((await api.read_file(result.skill)).text)
+            print([tool.name for tool in result.tools or []])
+            print([resource.uri for resource in result.resources or []])
+
+
+anyio.run(main)
 ```
 
-1. **List.** `skills/list` still returns paged summaries and skill URIs.
-   In Bookshop, `tools/list` returns only `store_hours`, even after the client
-   reads both skills. Follow the cursor even if filtering leaves a page empty.
-2. **Read.** Call `skills/get` with `{"uri": "skill://refunds/SKILL.md"}`.
-   The result keeps the existing `skill` field and adds an optional sibling
-   `tools` array of MCP Tool definitions. An absent array means no tools.
-   Here's an abbreviated result with just the shared tool and its input schema.
+`read_file` **verifies** each file before returning it. It checks that the entry lists the file, and compares the file's size and digest with the entry. For `SKILL.md`, it compares the frontmatter too. If a check fails, you get a `SkillVerificationError`.
 
-```json
-{
-  "skill": {"uri": "skill://refunds/SKILL.md"},
-  "tools": [
-    {
-      "name": "lookup_order",
-      "inputSchema": {
-        "type": "object",
-        "properties": {"order_id": {"type": "string"}},
-        "required": ["order_id"]
-      }
-    }
-  ]
-}
-```
+## What changes in revision 2?
 
-3. **Merge.** The demo client uses `SkillsV2ClientExtension` to read the
-   instructions and verify the Markdown. Resource and directory reads are
-   unchanged. The digest covers the file only. Tool schemas come from the
-   connected server. Keep one definition per server and tool name, and
-   reject conflicting definitions.
-4. **Call.** Use ordinary `tools/call` with
-   `{"name": "lookup_order", "arguments": {"order_id": "123"}}`.
-   Tools keep their names. They get no URI or activation step.
+Both peers advertise `{"revision": "2"}` under `io.modelcontextprotocol/skills` in their extension settings.
 
-### What about prompts and resources?
+* `skills/list` and the `skill` field of `skills/get` stay unchanged. In particular, `skill.resources` still describes the skill's files and their digests.
+* `skills/get` can also return `tools` and `resources` alongside `skill`. These optional arrays contain MCP definitions from the server. The file digests don't cover them.
+* `tools/list` and `resources/list` omit grouped entries even after a read. Follow pagination cursors through empty pages. Clients without revision 2 get the full lists. Skills requests require matching revisions.
+* Call tools by name and read resources by URI. A caller can do either before reading the skill, so check access in each handler.
+* The SDK may warn that `lookup_order` is missing from its tool list. The demo checks the output against the retrieved schema. Look for `Order 123: shipped` in the final line.
 
-The prototype groups tools only. Skill files such as `SKILL.md` are already
-MCP resources. To include supporting files, pass the SDK’s
-`SkillDefinition(..., files=...)` directly to `Skills`. The `Skill` constructor
-above doesn’t group arbitrary server resources or prompts. Their discovery
-stays unchanged.
+This prototype groups concrete resources. Resource templates and prompts retain ordinary SDK discovery. Prompt grouping is deferred because MCP Python 2.4.0 has no prompt binding hook for extensions.
 
-## Questions for working group review
-
-- **Can clients work with an incomplete list?** The client builds its own
-  catalog. How should the SDK use a retrieved output schema without another
-  `tools/list` lookup?
-- **What happens when revisions differ?** This prototype requires both peers to
-  choose revision 2. Clients without it get the full flat tool list. An older
-  Skills client can recognize the identifier but its first Skills request
-  will fail. The revision 2 client also refuses Skills requests against an
-  older server.
-- **What does discovery guarantee?** A client that knows a tool name can
-  call it before reading a skill. Servers must authorize each call
-  independently. [The tests](test_skills.py) exercise this behavior, shared
-  handlers and revision mismatches.
+Adapted from the MCP Python SDK [Skills guide](https://github.com/modelcontextprotocol/python-sdk/blob/v2.4.1/docs/advanced/skills.md) and [examples](https://github.com/modelcontextprotocol/python-sdk/tree/v2.4.1/docs_src/skills). See the [SDK license](LICENSE.python-sdk).

@@ -1,7 +1,12 @@
-"""Experimental Skills revision 2, on the public MCP 2.4 extension API."""
+"""The Skills extension (SEP-2640), experimental revision 2."""
+
+from __future__ import annotations
 
 from collections.abc import Callable, Sequence
+from dataclasses import dataclass
+from inspect import signature
 from typing import Any, TypeVar
+from weakref import WeakSet
 
 from mcp import Client, Method
 from mcp.extensions.skills.catalog import SkillCatalog, SkillSource
@@ -10,10 +15,13 @@ from mcp.extensions.skills.server import SkillDefinition
 from mcp.extensions.skills.server import Skills as BaseSkills
 from mcp.extensions.skills.types import GetSkillRequestParams
 from mcp.extensions.skills.types import GetSkillResult as BaseResult
-from mcp.server.extension import ToolBinding
+from mcp.server import MCPServer as BaseServer
+from mcp.server.extension import ResourceBinding, ToolBinding
+from mcp.server.mcpserver.resources import FunctionResource
+from mcp.server.mcpserver.resources import Resource as ServerResource
 from mcp.server.mcpserver.tools import Tool as FunctionTool
 from mcp.shared.exceptions import MCPError
-from mcp_types import Tool
+from mcp_types import Resource, Tool
 
 _Fn = TypeVar("_Fn", bound=Callable[..., Any])
 
@@ -27,14 +35,85 @@ def supports_v2(capabilities):
 
 
 class GetSkillResult(BaseResult):
+    """Result of `skills/get`."""
+
     tools: list[Tool] | None = None
+    resources: list[Resource] | None = None
 
 
 GET = Method("skills/get", GetSkillRequestParams, GetSkillResult)
 
 
+@dataclass(frozen=True)
+class _Member:
+    definition: Tool | Resource
+    binding: ToolBinding | ResourceBinding | None = None
+    handler: object | None = None
+
+    @property
+    def key(self) -> tuple[str, str]:
+        if isinstance(self.definition, Tool):
+            return "tools", self.definition.name
+        return "resources", self.definition.uri
+
+
+def _tool(item: Tool | Callable[..., Any]) -> _Member:
+    if isinstance(item, Tool):
+        return _Member(item)
+    if not callable(item):
+        raise TypeError("Skill tools must be callables or MCP Tool definitions")
+    info = FunctionTool.from_function(item)
+    definition = Tool(
+        name=info.name,
+        description=info.description,
+        input_schema=info.parameters,
+        output_schema=info.output_schema,
+    )
+    return _Member(definition, ToolBinding(item), item)
+
+
+def _resource(
+    item: Resource | ServerResource, handler: object | None = None
+) -> _Member:
+    if isinstance(item, Resource):
+        return _Member(item)
+    if not isinstance(item, ServerResource):
+        raise TypeError(
+            "Skill resources must be SDK resources or MCP Resource definitions"
+        )
+    definition = Resource(
+        uri=item.uri,
+        name=item.name or "",
+        title=item.title,
+        description=item.description,
+        mime_type=item.mime_type,
+        icons=item.icons,
+        annotations=item.annotations,
+        _meta=item.meta,
+    )
+    return _Member(
+        definition, ResourceBinding(item), handler if handler is not None else item
+    )
+
+
+def _reader(uri: str, fn: Callable[..., Any]) -> _Member:
+    if "{" in uri or "}" in uri or signature(fn).parameters:
+        raise ValueError(
+            "Use a concrete resource URI and a function with no parameters"
+        )
+    return _resource(FunctionResource.from_function(fn, uri), fn)
+
+
 class Skill:
-    """Declare functions or existing MCP tool definitions before constructing Skills."""
+    """A skill written in Python, to pass to `Skills`.
+
+    Args:
+        name: Up to 64 lowercase letters, digits and hyphens.
+        description: What the skill does and when to use it.
+        instructions: The Markdown body of `SKILL.md`. Indentation common to every line is removed.
+        tools: Functions or MCP tool definitions.
+        resources: SDK resources or MCP resource definitions.
+    """
 
     def __init__(
         self,
@@ -43,112 +122,152 @@ class Skill:
         instructions: str = "",
         *,
         tools: Sequence[Tool | Callable[..., Any]] = (),
+        resources: Sequence[Resource | ServerResource] = (),
     ):
         self.definition = SkillDefinition(
             name=name, description=description, instructions=instructions
         )
-        self.tools = list(tools)
-        self._bound = False
+        self._members = [_tool(item) for item in tools]
+        self._members.extend(_resource(item) for item in resources)
+        self._extensions: WeakSet[Skills] = WeakSet()
+
+    def _add(self, member: _Member) -> None:
+        extensions = list(self._extensions)
+        for extension in extensions:
+            extension._validate(member, [self])
+        for extension in extensions:
+            extension._add(member, [self])
+        self._members.append(member)
 
     def tool(self) -> Callable[[_Fn], _Fn]:
-        """Add a function before Skills copies this skill's tool list."""
+        """Decorator to register a tool."""
 
         def register(fn: _Fn) -> _Fn:
-            if self._bound:
-                raise RuntimeError(
-                    "Use @skill.tool() before creating Skills. "
-                    "After that, use @extension.tool(skills=[skill]) before creating MCPServer."
-                )
-            self.tools.append(fn)
+            self._add(_tool(fn))
+            return fn
+
+        return register
+
+    def resource(self, uri: str) -> Callable[[_Fn], _Fn]:
+        """Decorator to register a resource."""
+
+        def register(fn: _Fn) -> _Fn:
+            self._add(_reader(uri, fn))
             return fn
 
         return register
 
 
 class Skills(BaseSkills):
-    """Infer tool membership from each skill and register shared functions once."""
+    """The Skills extension: serve `skills/list`, `skills/get`, and directory reads.
+
+    Pass the directories, `SkillDefinition` or `Skill` objects to serve.
+    """
 
     def __init__(self, *sources: Skill | SkillSource):
         catalog = SkillCatalog(
             *(s.definition if isinstance(s, Skill) else s for s in sources)
         )
         super().__init__(catalog)
-        self.bindings: dict[str, ToolBinding] = {}
-        self.by_uri: dict[str, dict[str, Tool]] = {}
-        self.definitions: dict[str, Tool] = {}
+        self._files = set(catalog.resources)
+        self._servers: WeakSet[MCPServer] = WeakSet()
+        self._members: dict[tuple[str, str], _Member] = {}
         self._uris: dict[Skill, str] = {}
-        self._registered = False
+        self._by_uri: dict[str, dict[tuple[str, str], _Member]] = {}
         for source in sources:
             if isinstance(source, Skill):
                 (uri,) = SkillCatalog(source.definition).skills
                 self._uris[source] = uri
-                self.by_uri[uri] = {}
-                for item in source.tools:
-                    self._register(item, [uri])
-
-        # Leave the skills editable if any registration failed.
+                self._by_uri[uri] = {}
+                for member in source._members:
+                    self._register(member, [source])
         for skill in self._uris:
-            skill._bound = True
+            skill._extensions.add(self)
 
-    def tool(self, *, skills: Sequence[Skill]) -> Callable[[_Fn], _Fn]:
-        """Bind one function to one or more skills before constructing MCPServer."""
+    def _targets(self, skills: Sequence[Skill]) -> tuple[Skill, ...]:
         if not skills:
-            raise ValueError("Specify at least one skill or use @server.tool()")
+            raise ValueError("Specify at least one skill")
         if any(skill not in self._uris for skill in skills):
             raise ValueError("Use the Skill instances passed to this extension")
-        uris = [self._uris[skill] for skill in skills]
-        if len(set(uris)) != len(uris):
-            raise ValueError("Repeated skill in tool registration")
+        if len(set(skills)) != len(skills):
+            raise ValueError("Repeated skill in registration")
+        return tuple(skills)
+
+    def tool(self, *, skills: Sequence[Skill]) -> Callable[[_Fn], _Fn]:
+        """Decorator to register a tool."""
+        targets = self._targets(skills)
 
         def register(fn: _Fn) -> _Fn:
-            if self._registered:
-                raise RuntimeError(
-                    "Register skill tools before constructing the server"
-                )
-            self._register(fn, uris)
+            self._register(_tool(fn), targets)
             return fn
 
         return register
 
-    def _register(self, item: Tool | Callable[..., Any], uris: Sequence[str]) -> None:
-        if isinstance(item, Tool):
-            tool = item
-        elif callable(item):
-            info = FunctionTool.from_function(item)
-            existing = self.bindings.get(info.name)
-            if existing is not None and existing.fn is not item:
-                raise ValueError(f"Duplicate tool {info.name}")
-            tool = Tool(
-                name=info.name,
-                description=info.description,
-                input_schema=info.parameters,
-                output_schema=info.output_schema,
-            )
-        else:
-            raise TypeError("Skill tools must be callables or MCP Tool definitions")
+    def resource(self, uri: str, *, skills: Sequence[Skill]) -> Callable[[_Fn], _Fn]:
+        """Decorator to register a resource."""
+        targets = self._targets(skills)
 
-        # Validate every target before changing the catalog or installing a handler.
-        for uri in uris:
-            if tool.name in self.by_uri[uri]:
-                raise ValueError(f"Repeated tool in {uri}")
-        if self.definitions.get(tool.name, tool) != tool:
-            raise ValueError(f"Conflicting definitions for {tool.name}")
-        if not isinstance(item, Tool) and tool.name not in self.bindings:
-            self.bindings[tool.name] = ToolBinding(item)
-        self.definitions[tool.name] = tool
-        for uri in uris:
-            self.by_uri[uri][tool.name] = tool
+        def register(fn: _Fn) -> _Fn:
+            self._register(_reader(uri, fn), targets)
+            return fn
+
+        return register
+
+    def _validate(self, member: _Member, skills: Sequence[Skill]) -> None:
+        kind, key = member.key
+        if kind == "resources" and key in self._files:
+            raise ValueError(f"Conflicting skill file {key}")
+        for skill in skills:
+            if member.key in self._by_uri[self._uris[skill]]:
+                raise ValueError(f"Repeated {kind} entry {key}")
+        previous = self._members.get(member.key)
+        if previous is None:
+            return
+        if (
+            previous.handler is not None
+            and member.handler is not None
+            and previous.handler is not member.handler
+        ):
+            raise ValueError(f"Duplicate handler for {key}")
+        if previous.definition != member.definition:
+            raise ValueError(f"Conflicting definitions for {key}")
+
+    def _register(self, member: _Member, skills: Sequence[Skill]) -> None:
+        self._validate(member, skills)
+        self._add(member, skills)
+
+    def _add(self, member: _Member, skills: Sequence[Skill]) -> None:
+        previous = self._members.get(member.key)
+        if previous is None or previous.binding is None:
+            for server in self._servers:
+                if isinstance(member.binding, ToolBinding):
+                    server.add_tool(member.binding.fn)
+                elif isinstance(member.binding, ResourceBinding):
+                    server.add_resource(member.binding.resource)
+            self._members[member.key] = member
+        for skill in skills:
+            self._by_uri[self._uris[skill]][member.key] = member
 
     def tools(self):
-        return list(self.bindings.values())
+        return [
+            m.binding
+            for m in self._members.values()
+            if isinstance(m.binding, ToolBinding)
+        ]
+
+    def resources(self):
+        bindings = list(super().resources())
+        bindings.extend(
+            m.binding
+            for m in self._members.values()
+            if isinstance(m.binding, ResourceBinding)
+        )
+        return bindings
 
     def settings(self):
         return {**super().settings(), "revision": REVISION}
 
     def middleware_layers(self):
-        # MCPServer has already copied our bindings when it installs middleware.
-        # on_extensions_registered runs later, when the server starts.
-        self._registered = True
         return [self.disclose]
 
     async def disclose(self, ctx, call_next):
@@ -156,18 +275,30 @@ class Skills(BaseSkills):
         if ctx.method.startswith("skills/") and not enabled:
             raise MCPError(code=-32601, message="Skills revision 2 required")
         result = await call_next(ctx)
-        if enabled and ctx.method == "tools/list":
-            result["tools"] = [
-                t for t in result["tools"] if t["name"] not in self.definitions
+        if enabled and ctx.method in ("tools/list", "resources/list"):
+            kind = ctx.method.split("/")[0]
+            key = "name" if kind == "tools" else "uri"
+            result[kind] = [
+                item for item in result[kind] if (kind, item[key]) not in self._members
             ]
         if ctx.method == "skills/get":
-            tools = self.by_uri.get(result["skill"]["uri"])
-            if tools:
-                result["tools"] = [
-                    t.model_dump(mode="json", by_alias=True, exclude_none=True)
-                    for t in tools.values()
-                ]
+            members = self._by_uri.get(result["skill"]["uri"], {})
+            for (kind, _), member in members.items():
+                result.setdefault(kind, []).append(
+                    member.definition.model_dump(
+                        mode="json", by_alias=True, exclude_none=True
+                    )
+                )
         return result
+
+
+class MCPServer(BaseServer):
+    def __init__(self, *args, extensions=None, **kwargs):
+        extensions = tuple(extensions or ())
+        super().__init__(*args, extensions=extensions, **kwargs)
+        for extension in extensions:
+            if isinstance(extension, Skills):
+                extension._servers.add(self)
 
 
 class SkillsV2Client(SkillsClient):
@@ -202,7 +333,6 @@ class SkillsV2ClientExtension(SkillsClientExtension):
 
 
 def validate_output(tool, result):
-    """Check scoped results using only the schema in the retrieved skill."""
     if result.is_error or tool.output_schema is None:
         return
     from jsonschema import Draft202012Validator

@@ -1,10 +1,12 @@
 import pytest
 from mcp import Client
-from mcp.server import MCPServer
-from mcp_types import Tool
+from mcp.server import MCPServer as StockServer
+from mcp.server.mcpserver.resources import TextResource
+from mcp_types import Resource, Tool
 
 from demo import server
 from mcp_skills_v2 import (
+    MCPServer,
     Skill,
     Skills,
     SkillsV2ClientExtension,
@@ -142,7 +144,7 @@ async def test_shared_binding():
     def shared() -> int:
         return 1
 
-    fixture = MCPServer("shared", extensions=[Skills(a, b)])
+    fixture = StockServer("shared", extensions=[Skills(a, b)])
     async with Client(fixture, extensions=[SkillsV2ClientExtension()]) as c:
         api = c.extension(SkillsV2ClientExtension)
         first, second = (await api.list_skills()).skills
@@ -209,28 +211,123 @@ def test_decorator_rejects_invalid_membership_without_partial_registration():
     assert len(ext.tools()) == 1
 
 
-def test_no_late_registration():
-    a = Skill("a", "First")
-    ext = Skills(a)
-    MCPServer("shop", extensions=[ext])
-    with pytest.raises(RuntimeError, match="before constructing"):
-
-        @ext.tool(skills=[a])
-        def late() -> int:
-            return 1
-
-
-def test_skill_decorator_rejects_late_registration():
-    refunds = Skill("refunds", "Process refunds")
-    extension = Skills(refunds)
-
-    def lookup_order(order_id: str) -> str:
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "stage",
+    [
+        "constructor",
+        "before_extension",
+        "after_extension",
+        "before_server",
+        "after_server",
+    ],
+)
+async def test_shared_declarations(stage):
+    def lookup(order_id: str) -> str:
         return order_id
 
-    with pytest.raises(RuntimeError, match="extension.tool"):
-        refunds.tool()(lookup_order)
+    def policy() -> str:
+        return "30 days"
 
-    assert refunds.tools == []
-    assert extension.tools() == []
-    extension.tool(skills=[refunds])(lookup_order)
-    assert len(extension.tools()) == 1
+    uri = "shop://returns"
+    a, b = Skill("a", "First"), Skill("b", "Second")
+    if stage == "constructor":
+        shared = TextResource(uri=uri, name="policy", text=policy())
+        a = Skill("a", "First", tools=[lookup], resources=[shared])
+        b = Skill("b", "Second", tools=[lookup], resources=[shared])
+    elif stage == "before_extension":
+        for skill in (a, b):
+            skill.tool()(lookup)
+            skill.resource(uri)(policy)
+
+    ext = Skills(a, b)
+    if stage == "after_extension":
+        for skill in (a, b):
+            skill.tool()(lookup)
+            skill.resource(uri)(policy)
+    elif stage == "before_server":
+        ext.tool(skills=[a, b])(lookup)
+        ext.resource(uri, skills=[a, b])(policy)
+
+    shop = MCPServer("shop", extensions=[ext])
+    if stage == "after_server":
+        a.tool()(lookup)
+        ext.tool(skills=[b])(lookup)
+        ext.resource(uri, skills=[a])(policy)
+        b.resource(uri)(policy)
+
+    @shop.resource("shop://hours")
+    def hours() -> str:
+        return "9–5"
+
+    @shop.prompt()
+    def greeting() -> str:
+        return "Welcome"
+
+    assert len(ext.tools()) == 1
+    assert sum(r.resource.uri == uri for r in ext.resources()) == 1
+    async with Client(shop) as client:
+        assert [t.name for t in (await client.list_tools()).tools] == ["lookup"]
+        flat = {r.uri: r for r in (await client.list_resources()).resources}
+        assert uri in flat
+    async with Client(shop, extensions=[SkillsV2ClientExtension()]) as client:
+        api = client.extension(SkillsV2ClientExtension)
+        assert not (await client.list_tools()).tools
+        assert [p.name for p in (await client.list_prompts()).prompts] == ["greeting"]
+        greeting_result = await client.get_prompt("greeting")
+        assert greeting_result.messages[0].content.text == "Welcome"
+        assert (await client.read_resource(uri)).contents[0].text == "30 days"
+        assert {
+            r.uri for r in (await client.list_resources()).resources
+        } == flat.keys() - {uri}
+        for entry in (await api.list_skills()).skills:
+            result = await api.get_skill(entry.uri)
+            assert result.resources == [flat[uri]]
+            assert [r.uri for r in result.skill.resources] == [entry.uri]
+            assert (await api.read_file(result.skill)).text
+            assert [t.name for t in result.tools] == ["lookup"]
+        order = await client.call_tool("lookup", {"order_id": "123"})
+        assert order.content[0].text == "123"
+        assert {
+            r.uri for r in (await client.list_resources()).resources
+        } == flat.keys() - {uri}
+
+
+def test_resource_conflicts():
+    resource = Resource(uri="shop://policy", name="policy")
+    a = Skill("a", "First", resources=[resource])
+    b = Skill("b", "Second")
+    ext = Skills(a, b)
+    assert len(ext.resources()) == 2  # SKILL.md files
+    with pytest.raises(ValueError, match="Conflicting"):
+        ext.resource(resource.uri, skills=[b])(read_policy)
+    with pytest.raises(ValueError, match="Repeated"):
+        ext.resource(resource.uri, skills=[b, a])(read_policy)
+    with pytest.raises(ValueError, match="Conflicting"):
+        b.resource("skill://a/SKILL.md")(read_policy)
+    with pytest.raises(ValueError, match="concrete"):
+        b.resource("shop://{id}")(read_policy)
+    assert len(ext.resources()) == 2
+
+
+def read_policy():
+    return "policy"
+
+
+@pytest.mark.anyio
+async def test_skill_used_by_two_extensions():
+    s = Skill("shared", "Shared")
+    first, second = Skills(s), Skills(s)
+    shops = [MCPServer("shop", extensions=[ext]) for ext in (first, second)]
+
+    @s.tool()
+    def lookup() -> str:
+        return "ok"
+
+    @first.tool(skills=[s])
+    def local() -> str:
+        return "first"
+
+    for shop, expected in zip(shops, [{"lookup", "local"}, {"lookup"}], strict=True):
+        async with Client(shop) as client:
+            assert {t.name for t in (await client.list_tools()).tools} == expected
