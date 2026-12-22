@@ -48,9 +48,17 @@ class Skill:
             name=name, description=description, instructions=instructions
         )
         self.tools = list(tools)
+        self._bound = False
 
-    def tool(self):
-        def register(fn):
+    def tool(self) -> Callable[[_Fn], _Fn]:
+        """Add a function before Skills copies this skill's tool list."""
+
+        def register(fn: _Fn) -> _Fn:
+            if self._bound:
+                raise RuntimeError(
+                    "Use @skill.tool() before creating Skills. "
+                    "After that, use @extension.tool(skills=[skill]) before creating MCPServer."
+                )
             self.tools.append(fn)
             return fn
 
@@ -77,6 +85,10 @@ class Skills(BaseSkills):
                 self.by_uri[uri] = {}
                 for item in source.tools:
                     self._register(item, [uri])
+
+        # Leave the skills editable if any registration failed.
+        for skill in self._uris:
+            skill._bound = True
 
     def tool(self, *, skills: Sequence[Skill]) -> Callable[[_Fn], _Fn]:
         """Bind one function to one or more skills before constructing MCPServer."""

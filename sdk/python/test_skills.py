@@ -218,3 +218,19 @@ def test_no_late_registration():
         @ext.tool(skills=[a])
         def late() -> int:
             return 1
+
+
+def test_skill_decorator_rejects_late_registration():
+    refunds = Skill("refunds", "Process refunds")
+    extension = Skills(refunds)
+
+    def lookup_order(order_id: str) -> str:
+        return order_id
+
+    with pytest.raises(RuntimeError, match="extension.tool"):
+        refunds.tool()(lookup_order)
+
+    assert refunds.tools == []
+    assert extension.tools() == []
+    extension.tool(skills=[refunds])(lookup_order)
+    assert len(extension.tools()) == 1
