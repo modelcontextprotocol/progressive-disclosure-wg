@@ -2,9 +2,9 @@
 
 A **skill** is a directory of instructions that teaches an agent how to do one job. The agent sees its name and description up front, and reads the rest only when it needs it.
 
-The [Skills extension](https://modelcontextprotocol.io/extensions/skills/overview) lets your server ship skills next to the tools they describe.
-
-> **Working group prototype.** Revision 2 also lets a skill describe the tools and resources an agent needs for a job. This is an experiment based on [SEP-2640](https://github.com/modelcontextprotocol/modelcontextprotocol/issues/2640).
+> **Working Group Prototype**
+>
+> The [Skills extension](https://modelcontextprotocol.io/extensions/skills/overview) lets your server ship skills next to the tools they describe. Revision 2 lets the server declare which tools and resources each skill needs, so a client can automatically load their definitions when it reads the skill.
 
 Run the [Bookshop example](demo.py) from the repository root with [uv](https://docs.astral.sh/uv/). The client and server run in the same process.
 
