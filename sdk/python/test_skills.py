@@ -455,3 +455,113 @@ async def test_file_digest_covers_only_the_file():
         assert before.skill.resources == after.skill.resources
         verified = await api.read_file(after.skill)
         assert verified.text.rstrip().endswith("Check the order.")
+
+
+@pytest.mark.parametrize("kind", ["tool", "resource"])
+def test_conflict_when_attaching_skill(kind):
+    from mcp.server.mcpserver.tools import Tool as FunctionTool
+
+    def lookup(value: str) -> str:
+        return value
+
+    def public() -> str:
+        return "public"
+
+    uri = "shop://policy"
+    if kind == "tool":
+        skill = Skill("orders", "Orders", tools=[lookup])
+        options = {"tools": [FunctionTool.from_function(public, name="lookup")]}
+    else:
+        skill = Skill(
+            "orders", "Orders", resources=[TextResource(uri=uri, text="private")]
+        )
+        options = {"resources": [TextResource(uri=uri, text="public")]}
+    with pytest.raises(ValueError, match="Conflicting"):
+        MCPServer("shop", extensions=[Skills(skill)], **options)
+
+
+@pytest.mark.anyio
+async def test_public_handlers_survive_conflicting_skill_declarations():
+    skill = Skill("orders", "Orders")
+    ext = Skills(skill)
+    shop = MCPServer("shop", extensions=[ext])
+
+    other = MCPServer("other", extensions=[ext])
+
+    @shop.tool(name="lookup")
+    def public() -> str:
+        return "public"
+
+    @shop.resource("shop://policy")
+    def policy() -> str:
+        return "public"
+
+    def lookup(value: str) -> str:
+        return value
+
+    with pytest.raises(ValueError, match="Conflicting"):
+        skill.tool()(lookup)
+    with pytest.raises(ValueError, match="Conflicting"):
+        ext.resource("shop://policy", skills=[skill])(read_policy)
+
+    assert not await other.list_tools()
+    assert "shop://policy" not in [r.uri for r in await other.list_resources()]
+
+    async with Client(shop, extensions=[SkillsV2ClientExtension()]) as client:
+        result = await client.extension(SkillsV2ClientExtension).get_skill(
+            "skill://orders/SKILL.md"
+        )
+        assert result.tools is None and result.resources is None
+        assert [t.name for t in (await client.list_tools()).tools] == ["lookup"]
+        assert "shop://policy" in [
+            r.uri for r in (await client.list_resources()).resources
+        ]
+        assert (await client.call_tool("lookup", {})).content[0].text == "public"
+        assert (await client.read_resource("shop://policy")).contents[
+            0
+        ].text == "public"
+
+
+@pytest.mark.anyio
+async def test_skill_output_schema_matches_list_for_each_protocol():
+    from pydantic import RootModel
+
+    class Numbers(RootModel[list[int]]):
+        pass
+
+    def numbers() -> Numbers:
+        return Numbers([1, 2])
+
+    shop = MCPServer(
+        "shop", extensions=[Skills(Skill("stats", "Statistics", tools=[numbers]))]
+    )
+    for mode in ("legacy", "auto"):
+        async with Client(shop, mode=mode) as flat:
+            [listed] = (await flat.list_tools()).tools
+        async with Client(
+            shop, mode=mode, extensions=[SkillsV2ClientExtension()]
+        ) as client:
+            api = client.extension(SkillsV2ClientExtension)
+            [tool] = (await api.get_skill("skill://stats/SKILL.md")).tools
+            assert tool.output_schema == listed.output_schema
+            assert tool.output_schema["type"] == (
+                "object" if mode == "legacy" else "array"
+            )
+            result = await client.call_tool("numbers", {})
+            assert not result.is_error
+            validate_output(tool, result)
+
+
+@pytest.mark.anyio
+async def test_prebuilt_template_preserves_explicit_context():
+    def delivery(order_id: str, ctx) -> str:
+        return f"{ctx.mcp_server.name}: {order_id}"
+
+    template = ServerTemplate.from_function(
+        delivery, "shop://orders/{order_id}", context_kwarg="ctx"
+    )
+    skill = Skill("orders", "Orders", resources=[template])
+    shop = MCPServer("Bookshop", extensions=[Skills(skill)])
+    async with Client(shop, extensions=[SkillsV2ClientExtension()]) as client:
+        result = await client.read_resource("shop://orders/123")
+        assert result.contents[0].text == "Bookshop: 123"

@@ -20,6 +20,7 @@ from mcp.server.extension import ResourceBinding, ToolBinding
 from mcp.server.mcpserver.resources import FunctionResource
 from mcp.server.mcpserver.resources import Resource as ServerResource
 from mcp.server.mcpserver.resources import ResourceTemplate as ServerTemplate
+from mcp.server.mcpserver.server import _needs_result_wrapper, _wrap_output_schema
 from mcp.server.mcpserver.tools import Tool as FunctionTool
 from mcp.shared.exceptions import MCPError
 from mcp.shared.uri_template import UriTemplate
@@ -252,6 +253,9 @@ class Skills(BaseSkills):
             if member.key in self._by_uri[self._uris[skill]]:
                 raise ValueError(f"Repeated {kind} entry {key}")
         previous = self._members.get(member.key)
+        if previous is None or previous.binding is None:
+            for server in self._servers:
+                server._check_registration(member)
         if previous is None:
             return
         if (
@@ -316,11 +320,15 @@ class Skills(BaseSkills):
         if ctx.method == "skills/get":
             members = self._by_uri.get(result["skill"]["uri"], {})
             for (kind, _), member in members.items():
-                result.setdefault(kind, []).append(
-                    member.definition.model_dump(
-                        mode="json", by_alias=True, exclude_none=True
-                    )
+                definition = member.definition.model_dump(
+                    mode="json", by_alias=True, exclude_none=True
                 )
+                schema = definition.get("outputSchema")
+                if kind == "tools" and _needs_result_wrapper(
+                    schema, ctx.protocol_version
+                ):
+                    definition["outputSchema"] = _wrap_output_schema(schema)
+                result.setdefault(kind, []).append(definition)
         return result
 
 
@@ -331,25 +339,32 @@ class MCPServer(BaseServer):
         for extension in extensions:
             if isinstance(extension, Skills):
                 for member in extension._members.values():
+                    self._check_registration(member)
                     if isinstance(member.binding, ServerTemplate):
                         self._register_template(member.binding, member.handler)
                 extension._servers.add(self)
+
+    def _check_registration(self, member: _Member) -> None:
+        _, key = member.key
+        if isinstance(member.binding, ToolBinding):
+            tool = self._tool_manager.get_tool(key)
+            if tool is not None and tool.fn is not member.binding.fn:
+                raise ValueError(f"Conflicting tool handler for {key}")
+        elif isinstance(member.binding, ResourceBinding):
+            for resource in self._resource_manager.list_resources():
+                if resource.uri == key and resource is not member.binding.resource:
+                    raise ValueError(f"Conflicting resource handler for {key}")
+        elif isinstance(member.binding, ServerTemplate) and any(
+            t.uri_template == key for t in self._resource_manager.list_templates()
+        ):
+            raise ValueError(f"Conflicting resource template for {key}")
 
     def _register_template(self, template: ServerTemplate, handler: object) -> None:
         if callable(handler):
             self.resource(template.uri_template)(handler)
         else:
-            self.resource(
-                template.uri_template,
-                name=template.name,
-                title=template.title,
-                description=template.description,
-                mime_type=template.mime_type,
-                icons=template.icons,
-                annotations=template.annotations,
-                meta=template.meta,
-                security=template.security,
-            )(template.fn)
+            # MCP 2.4.0's resource decorator can't forward an explicit context_kwarg.
+            self._resource_manager._templates[template.uri_template] = template
 
 
 class SkillsV2Client(SkillsClient):
