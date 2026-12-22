@@ -12,7 +12,32 @@ uv run --frozen python demo.py
 uv run --frozen pytest -q
 ```
 
-The Bookshop demo lists only `lookup`, loads the refunds manifest, verifies and reads its Markdown, discovers `issue_refund`, then calls it by name. The SDK may warn that the tool is absent from its flat schema cache. The example checks the result against the retrieved schema with `validate_output`.
+## Shared tools and workflow membership
+
+Declare membership on each skill. The Bookshop example in [demo.py](demo.py) uses Python functions.
+
+```python
+refunds = Skill("refunds", "Process refunds", tools=[lookup_order, issue_refund])
+shipping = Skill("shipping", "Manage shipments", tools=[lookup_order, track_shipment])
+server = MCPServer("Bookshop", extensions=[Skills(refunds, shipping)])
+```
+
+The demo also registers `store_hours` with `@server.tool()`. For a client using revision 2, the server's `tools/list` always returns just that tool. The client combines it with the definitions from the skills it has read.
+
+| Skills read | Callable tools shown by the demo client |
+|---|---|
+| None | `store_hours` |
+| Refunds | `store_hours`, `lookup_order`, `issue_refund` |
+| Shipping | `store_hours`, `lookup_order`, `track_shipment` |
+| Both | `store_hours`, `lookup_order`, `issue_refund`, `track_shipment` |
+
+Each `skills/get` carries the full definition of `lookup_order`. The demo verifies the Markdown and merges identical definitions by name within the server. The call uses `lookup_order` alone. The SDK may warn that the tool is absent from its flat schema cache. The example checks the result against the retrieved schema with `validate_output`.
+
+Use `tools=[]` or omit the argument for an instructions-only skill. The `@skill.tool()` decorator appends a function to the same list before constructing `Skills`. Reuse the same function object across skills to register a single handler. A low-level server can instead pass existing `mcp_types.Tool` definitions in each list and retain its own dispatcher. Repeated names within a skill, conflicting definitions and different functions with the same name are rejected.
+
+### What about nested skills?
+
+The graph has two kinds of nodes, skills and tools. An edge means the skill discloses that tool. Two skills can share a tool without either one loading the other. For example, reading refunds does not expose `track_shipment`. A skill can mention another workflow in its instructions, but there is no child-skill field, recursive loading or inherited membership. To share a prerequisite today, include it explicitly in each workflow that needs it.
 
 To check against a sibling SDK checkout, run
 
@@ -38,6 +63,5 @@ Both peers advertise the same extension identifier in their capabilities. Each p
 * `resources/read` and directory reads keep the existing resource and verification semantics. Tools have names only. Their schemas are supplied by the connected server and are outside the Markdown digest.
 * `tools/list` may be incomplete for negotiated clients. Reading a skill never changes the server's list. Ordinary `tools/call` uses the server-local name, including before discovery. The server must authorize each call independently.
 * The prototype leaves flat discovery complete for clients without revision 2 and rejects their Skills requests. An older Skills client can see the identifier and fail on the first Skills method. The MVP assumes a coordinated opt-in. A deployment requiring concurrent support would need a separate compatibility decision.
-* A tool may appear in several skills under the same name and definition. Conflicting definitions are rejected. Reserve a distinct name for each top-level tool. A code skill registers its decorated functions once. For an existing low-level server, supply `scoped_tools` keyed by skill URI and keep its call dispatcher.
 
 The scope is a static catalog with one level of tools. Nested skills, prompts, server-side activation, durable schema caches and principal-specific catalogs are outside this experiment. Middleware filters returned pages, so a client should follow cursors even after an empty page. One SDK issue for follow-up is a public way to pass the retrieved output schema into ordinary calls without a redundant list lookup.

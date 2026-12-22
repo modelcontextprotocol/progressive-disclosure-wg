@@ -23,13 +23,21 @@ async def test_stateless():
     async with Client(server, extensions=[SkillsV2ClientExtension()]) as c:
         assert supports_v2(c.server_capabilities)
         api = c.extension(SkillsV2ClientExtension)
-        assert [t.name for t in (await c.list_tools()).tools] == ["lookup"]
+        assert [t.name for t in (await c.list_tools()).tools] == ["store_hours"]
         result = await c.call_tool("issue_refund", {"order": "123"})
         assert not result.is_error
-        (entry,) = (await api.list_skills()).skills
-        assert "tools" not in entry.model_dump()
-        detail = await api.get_skill(entry.uri)
-        (tool,) = detail.tools
+        entries = {s.name: s for s in (await api.list_skills()).skills}
+        assert entries.keys() == {"refunds", "shipping"}
+        assert all("tools" not in entry.model_dump() for entry in entries.values())
+        detail = await api.get_skill(entries["refunds"].uri)
+        shipping = await api.get_skill(entries["shipping"].uri)
+        refunds_tools = {t.name: t for t in detail.tools}
+        shipping_tools = {t.name: t for t in shipping.tools}
+        assert refunds_tools.keys() == {"lookup_order", "issue_refund"}
+        assert shipping_tools.keys() == {"lookup_order", "track_shipment"}
+        assert refunds_tools["lookup_order"] == shipping_tools["lookup_order"]
+        assert not (await c.call_tool("lookup_order", {"order": "123"})).is_error
+        tool = refunds_tools["issue_refund"]
         assert tool.name == "issue_refund" and tool.input_schema["required"] == [
             "order"
         ]
@@ -39,10 +47,12 @@ async def test_stateless():
                 tool, result.model_copy(update={"structured_content": {"result": 3}})
             )
         assert "Check the order" in (await api.read_file(detail.skill)).text
-        assert [t.name for t in (await c.list_tools()).tools] == ["lookup"]
+        assert [t.name for t in (await c.list_tools()).tools] == ["store_hours"]
     async with Client(server) as c:
         assert {t.name for t in (await c.list_tools()).tools} == {
-            "lookup",
+            "store_hours",
+            "lookup_order",
+            "track_shipment",
             "issue_refund",
         }
 
@@ -62,18 +72,42 @@ async def test_plain_files(tmp_path):
         assert (await api.get_skill("skill://policy/SKILL.md")).tools is None
 
 
+@pytest.mark.anyio
+async def test_existing_definitions_share_without_registering_handlers():
+    shared = Tool(name="shared", input_schema={"type": "object"})
+    ext = Skills(
+        Skill("a", "First", tools=[shared]),
+        Skill("b", "Second", tools=[shared.model_copy()]),
+        Skill("guide", "Instructions only", tools=[]),
+    )
+    assert ext.tools() == []
+    fixture = MCPServer("existing", extensions=[ext])
+    async with Client(fixture, extensions=[SkillsV2ClientExtension()]) as client:
+        api = client.extension(SkillsV2ClientExtension)
+        for entry in (await api.list_skills()).skills:
+            expected = None if entry.name == "guide" else [shared]
+            assert (await api.get_skill(entry.uri)).tools == expected
+
+
 def test_conflicting():
+    shared = Tool(name="shared", description="First", input_schema={})
+    other = shared.model_copy(update={"description": "Second"})
     with pytest.raises(ValueError, match="Conflicting"):
-        Skills(
-            Skill("a", "First"),
-            Skill("b", "Second"),
-            scoped_tools={
-                f"skill://{k}/SKILL.md": [
-                    Tool(name="shared", description=k, input_schema={})
-                ]
-                for k in "ab"
-            },
-        )
+        Skills(Skill("a", "First", tools=[shared]), Skill("b", "Second", tools=[other]))
+    with pytest.raises(ValueError, match="Repeated"):
+        Skills(Skill("a", "First", tools=[shared, shared]))
+
+
+def test_conflicting_handlers():
+    def first() -> int:
+        return 1
+
+    def second() -> int:
+        return 2
+
+    second.__name__ = first.__name__
+    with pytest.raises(ValueError, match="Duplicate"):
+        Skills(Skill("a", "First", tools=[first]), Skill("b", "Second", tools=[second]))
 
 
 @pytest.mark.anyio
@@ -82,7 +116,7 @@ async def test_no_implicit_upgrade():
     from mcp.shared.exceptions import MCPError
 
     async with Client(server, extensions=[SkillsClientExtension()]) as c:
-        assert len((await c.list_tools()).tools) == 2
+        assert len((await c.list_tools()).tools) == 4
         with pytest.raises(MCPError, match="revision 2 required"):
             await c.extension(SkillsClientExtension).list_skills()
 

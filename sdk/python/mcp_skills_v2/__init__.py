@@ -1,6 +1,6 @@
 """Experimental Skills revision 2, on the public MCP 2.4 extension API."""
 
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Sequence
 from typing import Any
 
 from mcp import Client, Method
@@ -32,61 +32,70 @@ GET = Method("skills/get", GetSkillRequestParams, GetSkillResult)
 
 
 class Skill:
-    """A code-defined skill. Decorate functions before constructing Skills."""
+    """Declare functions or existing MCP tool definitions before constructing Skills."""
 
-    def __init__(self, name: str, description: str, instructions: str = ""):
+    def __init__(
+        self,
+        name: str,
+        description: str,
+        instructions: str = "",
+        *,
+        tools: Sequence[Tool | Callable[..., Any]] = (),
+    ):
         self.definition = SkillDefinition(
             name=name, description=description, instructions=instructions
         )
-        self.functions: list[Callable[..., Any]] = []
+        self.tools = list(tools)
 
     def tool(self):
         def register(fn):
-            self.functions.append(fn)
+            self.tools.append(fn)
             return fn
 
         return register
 
 
 class Skills(BaseSkills):
-    """Register code skills or attach existing MCP tools by skill URI."""
+    """Infer tool membership from each skill and register shared functions once."""
 
-    def __init__(
-        self,
-        *sources: Skill | SkillSource,
-        scoped_tools: Mapping[str, Sequence[Tool]] | None = None,
-    ):
+    def __init__(self, *sources: Skill | SkillSource):
         catalog = SkillCatalog(
             *(s.definition if isinstance(s, Skill) else s for s in sources)
         )
         super().__init__(catalog)
-        self.bindings = {}
-        self.by_uri = {uri: list(tools) for uri, tools in (scoped_tools or {}).items()}
+        self.bindings: dict[str, ToolBinding] = {}
+        self.by_uri: dict[str, list[Tool]] = {}
+        self.definitions: dict[str, Tool] = {}
         for source in sources:
             if not isinstance(source, Skill):
                 continue
             (uri,) = SkillCatalog(source.definition).skills
-            for fn in source.functions:
-                info = FunctionTool.from_function(fn)
-                if info.name in self.bindings and self.bindings[info.name].fn is not fn:
-                    raise ValueError(f"Duplicate tool {info.name}")
-                self.bindings[info.name] = ToolBinding(fn)
-                tool = Tool(
-                    name=info.name,
-                    description=info.description,
-                    input_schema=info.parameters,
-                    output_schema=info.output_schema,
-                )
-                self.by_uri.setdefault(uri, []).append(tool)
-        self.definitions = {}
-        for uri, tools in self.by_uri.items():
-            if uri not in catalog.skills:
-                raise ValueError(f"Unknown skill: {uri}")
-            if len({t.name for t in tools}) != len(tools):
-                raise ValueError(f"Repeated tool in {uri}")
-            for tool in tools:
+            members: dict[str, Tool] = {}
+            for item in source.tools:
+                tool = item if isinstance(item, Tool) else self._bind(item)
+                if tool.name in members:
+                    raise ValueError(f"Repeated tool in {uri}")
                 if self.definitions.setdefault(tool.name, tool) != tool:
                     raise ValueError(f"Conflicting definitions for {tool.name}")
+                members[tool.name] = tool
+            self.by_uri[uri] = list(members.values())
+
+    def _bind(self, fn: Callable[..., Any]) -> Tool:
+        if not callable(fn):
+            raise TypeError("Skill tools must be callables or MCP Tool definitions")
+        info = FunctionTool.from_function(fn)
+        existing = self.bindings.get(info.name)
+        if existing is not None:
+            if existing.fn is not fn:
+                raise ValueError(f"Duplicate tool {info.name}")
+            return self.definitions[info.name]
+        self.bindings[info.name] = ToolBinding(fn)
+        return Tool(
+            name=info.name,
+            description=info.description,
+            input_schema=info.parameters,
+            output_schema=info.output_schema,
+        )
 
     def tools(self):
         return list(self.bindings.values())
